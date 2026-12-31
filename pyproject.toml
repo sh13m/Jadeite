@@ -1,0 +1,37 @@
+[project]
+name = "jadeite"
+version = "0.1.0"
+description = "A riichi mahjong bot."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "riichienv",
+]
+
+[dependency-groups]
+dev = [
+    "pre-commit",
+    "ruff",
+    "ty",
+]
+
+[build-system]
+requires = ["uv_build>=0.10.9,<0.11.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+target-version = "py312"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+extend-select = ["ANN"]
+
+[tool.ty.environment]
+python-version = "3.12"
+
+[tool.ty.rules]
+dynamic-function-decorator-return = "error"
+missing-type-argument = "error"
+possibly-unresolved-reference = "warn"
+unsound-return = "error"
