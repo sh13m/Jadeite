@@ -11,11 +11,11 @@ import numpy as np
 from numpy.typing import NDArray
 from riichienv import Observation
 
+from jadeite.model.actions import N_ACTIONS, RED_FIVES, legal_actions_by_id
+
 N_TILES = 34
 N_PLAYERS = 4
-N_ACTIONS = 82
 N_EXTENDED_CHANNELS = 215
-RED_FIVES = (16, 52, 88)
 
 # Channels 194-214 (offered tile, last tedashi, riichi discard) are skipped: they
 # store the tile kind as one scalar, and the opponent ones use absolute seats.
@@ -41,7 +41,7 @@ TILE_CHANNELS = np.array(
         *range(94, 178),  # all melds
     ],
 )
-N_EVENT_PLANES = 7
+N_EVENT_PLANES = 9
 N_GLOBAL_FEATURES = len(GLOBAL_CHANNELS)
 N_TILE_FEATURES = len(TILE_CHANNELS) + N_EVENT_PLANES
 # Per opponent: at least 1, 2, 3 and 4 copies held, plus a red five plane.
@@ -60,14 +60,24 @@ class Features(NamedTuple):
 
 
 def _tile_event_planes(obs: Observation) -> FloatArray:
-    """Mark the offered tile, and each opponent's last tedashi and riichi tile."""
+    """Mark single tiles that the encoder's channels leave out.
+
+    Planes: offered tile, last tedashi and riichi tile of each opponent, offered
+    tile is a red five, red five already discarded or shown as an indicator.
+    """
     planes = np.zeros((N_EVENT_PLANES, N_TILES), dtype=np.float16)
     # These attributes exist on 4-player observations but not in RiichiEnv's stubs.
     offered: int | None = obs.last_discard  # ty: ignore[missing-attribute]
     tedashis: list[int | None] = obs.last_tedashis  # ty: ignore[missing-attribute]
     riichi_tiles: list[int | None] = obs.riichi_sutehais  # ty: ignore[missing-attribute]
+    rivers: list[list[int]] = obs.discards  # ty: ignore[missing-attribute]
     if offered is not None:
         planes[0, offered // 4] = 1
+        planes[7, offered // 4] = offered in RED_FIVES
+    for tiles in (*rivers, obs.dora_indicators):
+        for tile in tiles:
+            if tile in RED_FIVES:
+                planes[8, tile // 4] = 1
     for offset in range(1, N_PLAYERS):
         seat = (obs.player_id + offset) % N_PLAYERS
         tedashi = tedashis[seat]
@@ -86,11 +96,12 @@ def encode_observation(obs: Observation) -> Features:
     tiles = np.concatenate(
         (raw[TILE_CHANNELS].astype(np.float16), _tile_event_planes(obs)),
     )
-    mask: bytes = obs.mask()  # ty: ignore[missing-attribute]
+    mask = np.zeros(N_ACTIONS, dtype=np.bool_)
+    mask[list(legal_actions_by_id(obs))] = True
     return Features(
         tiles=tiles.T,
         table=raw[GLOBAL_CHANNELS, 0].astype(np.float16),
-        mask=np.frombuffer(mask, dtype=np.uint8).astype(np.bool_),
+        mask=mask,
     )
 
 

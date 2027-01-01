@@ -118,7 +118,13 @@ def train(args: argparse.Namespace) -> None:
     )
     trainer = PPOTrainer(model, config, device)
     if checkpoint is not None:
-        trainer.load_state_dict(checkpoint["trainer"])
+        try:
+            trainer.load_state_dict(checkpoint["trainer"])
+        except RuntimeError as exc:
+            raise SystemExit(
+                f"{checkpoint_path} was saved by an incompatible model version; "
+                "start a new --run-dir",
+            ) from exc
 
     run_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / "log.jsonl"

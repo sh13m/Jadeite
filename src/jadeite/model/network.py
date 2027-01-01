@@ -11,6 +11,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from jadeite.model.actions import RED_FIVE_KINDS
 from jadeite.model.features import (
     N_GLOBAL_FEATURES,
     N_HIDDEN_FEATURES,
@@ -18,9 +19,9 @@ from jadeite.model.features import (
     N_TILES,
 )
 
-# RiichiEnv action ids: 0-33 discard, 34-41 global, 42-75 kan, 76-81 global.
-GLOBAL_ACTIONS_BEFORE_KAN = 8
-GLOBAL_ACTIONS_AFTER_KAN = 6
+# The global field reads action ids 37-41 and 76-85. See `jadeite.model.actions`.
+GLOBAL_ACTIONS_BEFORE_KAN = 5
+GLOBAL_ACTIONS_AFTER_KAN = 10
 
 
 @dataclass(frozen=True)
@@ -133,13 +134,13 @@ class FieldEncoder(nn.Module):
 
 
 class Actor(nn.Module):
-    """Policy over the 82 RiichiEnv actions, from public information only."""
+    """Policy over `jadeite.model.actions`, from public information only."""
 
     def __init__(self, config: ModelConfig) -> None:
         """Create the encoder and the per-field readouts."""
         super().__init__()
         self.encoder = FieldEncoder(config, N_TILE_FEATURES)
-        self.tile_head = nn.Linear(config.width, 2)  # discard, kan
+        self.tile_head = nn.Linear(config.width, 3)  # discard, kan, red discard
         self.global_head = nn.Linear(
             config.width,
             GLOBAL_ACTIONS_BEFORE_KAN + GLOBAL_ACTIONS_AFTER_KAN,
@@ -152,12 +153,13 @@ class Actor(nn.Module):
     def forward(self, tiles: Tensor, table: Tensor, mask: Tensor) -> Tensor:
         """Return log-probabilities, with illegal actions at a huge negative value."""
         tile_fields, global_field = self.encoder(tiles, table)
-        discard, kan = self.tile_head(tile_fields).unbind(-1)
+        discard, kan, red = self.tile_head(tile_fields).unbind(-1)
+        red_discard = red[:, RED_FIVE_KINDS]
         before, after = self.global_head(global_field).split(
             (GLOBAL_ACTIONS_BEFORE_KAN, GLOBAL_ACTIONS_AFTER_KAN),
             dim=-1,
         )
-        logits = torch.cat((discard, before, kan, after), dim=-1).float()
+        logits = torch.cat((discard, red_discard, before, kan, after), dim=-1).float()
         logits = logits.masked_fill(~mask, torch.finfo(logits.dtype).min)
         return logits.log_softmax(dim=-1)
 

@@ -12,8 +12,8 @@ from numpy.typing import NDArray
 from riichienv import Action, Action3P, Observation, RiichiEnv
 
 from jadeite.heuristic import choose_action
+from jadeite.model.actions import N_ACTIONS, legal_actions_by_id
 from jadeite.model.features import (
-    N_ACTIONS,
     N_GLOBAL_FEATURES,
     N_HIDDEN_FEATURES,
     N_PLAYERS,
@@ -100,12 +100,8 @@ class _Table:
 
     def advance(self, actions: list[int]) -> None:
         """Play the model's actions, then run until it must act again."""
-        for obs, action_id in zip(self.waiting, actions, strict=True):
-            # Missing from RiichiEnv's stubs for 4-player observations.
-            action: Action | None = obs.find_action(action_id)  # ty: ignore[missing-attribute]
-            if action is None:
-                raise ValueError(f"action {action_id} is not legal")
-            self.ready[obs.player_id] = action
+        for obs, chosen in zip(self.waiting, actions, strict=True):
+            self.ready[obs.player_id] = legal_actions_by_id(obs)[chosen]
         self._sort(self.env.step(self.ready))
         while not self.waiting and not self.env.done():
             self._sort(self.env.step(self.ready))
