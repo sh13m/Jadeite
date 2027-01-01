@@ -28,3 +28,15 @@ uv run jadeite-client --mode ranked --loop 10
 ```
 
 Validation uses `wss://game.riichi.dev/ws/validate`. Ranked play uses `wss://game.riichi.dev/ws/ranked`. The client reads `RIICHI_BOT_TOKEN` from the environment or `.env`.
+
+## License
+
+[![AGPL-3.0-or-later](assets/agpl.png)](LICENSE)
+
+Copyright (C) 2026-2027 sh13m
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.
