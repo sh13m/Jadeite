@@ -23,6 +23,17 @@ def choose_action(obs: Observation) -> Action:
         if action.action_type in (ActionType.TSUMO, ActionType.RON):
             return action
 
+    kyuushu = next(
+        (
+            action
+            for action in actions
+            if action.action_type == ActionType.KYUSHU_KYUHAI
+        ),
+        None,
+    )
+    if kyuushu is not None:
+        return kyuushu
+
     discards = [
         action for action in actions if action.action_type == ActionType.DISCARD
     ]
