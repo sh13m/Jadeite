@@ -1,8 +1,17 @@
 """Yaku checks for waits and winning tiles."""
 
 from dataclasses import dataclass
+from typing import Any
 
-from riichienv import ActionType, Conditions, HandEvaluator, Meld, MeldType, Observation
+from riichienv import (
+    Action,
+    ActionType,
+    Conditions,
+    HandEvaluator,
+    Meld,
+    MeldType,
+    Observation,
+)
 
 RED_FIVE_IDS = frozenset({16, 52, 88})
 
@@ -18,14 +27,18 @@ class HandContext:
     kuitan: bool = True
 
 
-def context_from_obs(obs: Observation) -> HandContext:
+def context_from_obs(
+    obs: Observation,
+    *,
+    actions: list[Action] | None = None,
+    state: dict[str, Any] | None = None,
+) -> HandContext:
     """Build yaku context from a RiichiEnv observation."""
-    state = obs.to_dict()
+    state = obs.to_dict() if state is None else state
+    actions = obs.legal_actions() if actions is None else actions
     oya = int(state["oya"])
     declared = list(state["riichi_declared"])
-    riichi_legal = any(
-        action.action_type == ActionType.RIICHI for action in obs.legal_actions()
-    )
+    riichi_legal = any(action.action_type == ActionType.RIICHI for action in actions)
     return HandContext(
         player_wind=(obs.player_id - oya) % 4,
         round_wind=int(state["round_wind"]),
