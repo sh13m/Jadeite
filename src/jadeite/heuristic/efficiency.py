@@ -11,6 +11,11 @@ from riichienv import (
     Observation,
 )
 
+from jadeite.heuristic.shapes import (
+    HandPlan,
+    choose_hand_plan,
+    plan_shanten,
+)
 from jadeite.heuristic.tiles import (
     N_TILE_TYPES,
     RED_FIVE_IDS,
@@ -228,6 +233,30 @@ def _improving_draws(
     return draws
 
 
+def _plan_improving_draws(
+    closed: list[int],
+    melds: list[Meld],
+    visible: list[int],
+    plan: HandPlan,
+    *,
+    base_shanten: int,
+) -> list[ImprovingDraw]:
+    """Return draws that lower shanten for a chiitoi or toitoi plan."""
+    used_ids = _used_tile_ids(closed, melds)
+    draws: list[ImprovingDraw] = []
+    for kind in range(N_TILE_TYPES):
+        remaining = 4 - visible[kind]
+        if remaining <= 0:
+            continue
+        draw_id = _unused_tile_id(kind, used_ids)
+        if draw_id is None:
+            continue
+        new_shanten = plan_shanten([*closed, draw_id], melds, plan)
+        if new_shanten < base_shanten:
+            draws.append((kind, draw_id, remaining, new_shanten))
+    return draws
+
+
 def ukeire(
     closed: list[int],
     melds: list[Meld],
@@ -289,26 +318,48 @@ def shape_score(
     early_game: bool = False,
     meld_tiles: list[int] | None = None,
     base_shanten: int | None = None,
+    plan: HandPlan | None = None,
 ) -> Score:
     """Score a 13-tile-equivalent shape. Lower is better."""
     red_penalty = 1 if discard_tile in RED_FIVE_IDS else 0
     meld_tiles = meld_shanten_tiles(melds) if meld_tiles is None else meld_tiles
-    shanten = (
-        calc_shanten(closed, melds, meld_tiles)
-        if base_shanten is None
-        else base_shanten
-    )
-    draws = _improving_draws(
-        closed,
-        melds,
-        visible,
-        base_shanten=shanten,
-        meld_tiles=meld_tiles,
-    )
-    yaku_outs = _yaku_ukeire_from_draws(closed, melds, ctx, draws, shanten)
-    no_yaku_tenpai = (
-        1 if shanten == 0 and not shape_has_yaku_wait(closed, melds, ctx) else 0
-    )
+    plan = choose_hand_plan(closed, melds) if plan is None else plan
+    if plan == HandPlan.STANDARD:
+        shanten = (
+            calc_shanten(closed, melds, meld_tiles)
+            if base_shanten is None
+            else base_shanten
+        )
+        draws = _improving_draws(
+            closed,
+            melds,
+            visible,
+            base_shanten=shanten,
+            meld_tiles=meld_tiles,
+        )
+        yaku_outs = _yaku_ukeire_from_draws(closed, melds, ctx, draws, shanten)
+        no_yaku_tenpai = (
+            1 if shanten == 0 and not shape_has_yaku_wait(closed, melds, ctx) else 0
+        )
+    else:
+        shanten = (
+            plan_shanten(closed, melds, plan) if base_shanten is None else base_shanten
+        )
+        draws = _plan_improving_draws(
+            closed,
+            melds,
+            visible,
+            plan,
+            base_shanten=shanten,
+        )
+        yaku_outs = ukeire(closed, melds, visible, draws=draws)
+        no_yaku_tenpai = (
+            1
+            if shanten == 0
+            and plan == HandPlan.TOITOI
+            and not shape_has_yaku_wait(closed, melds, ctx)
+            else 0
+        )
     isolated_rank, class_rank = _early_discard_ranks(
         discard_tile,
         closed,
@@ -447,6 +498,7 @@ def _score_discard_tile(
     *,
     early_game: bool,
     shanten: int,
+    plan: HandPlan,
 ) -> Score:
     closed = _closed_without(hand, discard_tile)
     return shape_score(
@@ -458,6 +510,7 @@ def _score_discard_tile(
         early_game=early_game,
         meld_tiles=meld_tiles,
         base_shanten=shanten,
+        plan=plan,
     )
 
 
@@ -480,15 +533,21 @@ def _best_discard_from_tiles(
     if not candidates:
         return WORST_SCORE, {}
 
+    plan = choose_hand_plan(hand, melds)
     evaluated: list[tuple[int, list[int], int]] = []
     for tile_id in candidates:
         closed = _closed_without(hand, tile_id)
-        cached = (
-            None
-            if shanten_cache is None
-            else shanten_cache.get(discard_cache_key(tile_id))
-        )
-        shanten = calc_shanten(closed, melds, meld_tiles) if cached is None else cached
+        if plan == HandPlan.STANDARD:
+            cached = (
+                None
+                if shanten_cache is None
+                else shanten_cache.get(discard_cache_key(tile_id))
+            )
+            shanten = (
+                calc_shanten(closed, melds, meld_tiles) if cached is None else cached
+            )
+        else:
+            shanten = plan_shanten(closed, melds, plan)
         evaluated.append((tile_id, closed, shanten))
 
     def full_scores(
@@ -520,6 +579,7 @@ def _best_discard_from_tiles(
                     ctx,
                     early_game=early_game,
                     shanten=shanten,
+                    plan=plan,
                 ),
                 tile_id,
             )
@@ -740,10 +800,14 @@ def call_has_yaku(
     decision: DecisionState | None = None,
 ) -> bool:
     """Return whether an open call still leaves a yaku in the hand."""
+    decision = decision_state(obs) if decision is None else decision
+    plan = choose_hand_plan(decision.hand, decision.melds)
+    if plan == HandPlan.CHIITOI:
+        return False
     if action.action_type == ActionType.ANKAN:
         return True
-
-    decision = decision_state(obs) if decision is None else decision
+    if plan == HandPlan.TOITOI and action.action_type == ActionType.CHI:
+        return False
     closed, melds = _call_melds(obs, action, decision)
     ctx = _open_call_context(decision)
     if action.action_type not in (ActionType.CHI, ActionType.PON):

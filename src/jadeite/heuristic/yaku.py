@@ -14,6 +14,7 @@ from riichienv import (
     WinResult,
 )
 
+from jadeite.heuristic.shapes import chiitoi_shanten
 from jadeite.heuristic.tiles import (
     RED_FIVE_IDS,
     calc_shanten,
@@ -352,6 +353,8 @@ def _estimated_han(closed: list[int], melds: list[Meld], ctx: HandContext) -> in
     han = _held_dora_han(closed, melds, ctx)
     if _is_menzen(melds) and ctx.riichi:
         han += 1
+    if _is_menzen(melds) and chiitoi_shanten(closed, melds) <= 1:
+        han += 2
     if ctx.kuitan and is_tanyao(closed, melds):
         han += 1
     suits = {tile_kind(tile_id) // 9 for tile_id in tiles if tile_kind(tile_id) < 27}
