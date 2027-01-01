@@ -21,14 +21,90 @@ from jadeite.model.yaku import (
 N_TILE_TYPES = 34
 RED_FIVE_IDS = frozenset({16, 52, 88})
 KAN_MELD_TYPES = (MeldType.Ankan, MeldType.Daiminkan, MeldType.Kakan)
+EARLY_GAME_OWN_DISCARDS = 6
 
-# Lower is better: no-yaku tenpai penalty, shanten, -yaku ukeire, -ukeire, red discard.
-Score = tuple[int, int, int, int, int]
+# Lower is better: no-yaku tenpai penalty, shanten, isolated junk discard,
+# -yaku ukeire, -ukeire, discard class, red discard.
+Score = tuple[int, int, int, int, int, int, int]
+DEFAULT_DISCARD_RANKS = (1, 2)
 
 
 def tile_kind(tile_id: int) -> int:
     """Return the 34-format kind for a 136-format tile id."""
     return tile_id // 4
+
+
+def _is_terminal_kind(kind: int) -> bool:
+    return kind < 27 and kind % 9 in (0, 8)
+
+
+def _is_yakuhai_kind(kind: int, ctx: HandContext) -> bool:
+    if kind >= 31:
+        return True
+    return kind in {27 + ctx.player_wind, 27 + ctx.round_wind}
+
+
+def _dora_kind(indicator_id: int) -> int:
+    kind = tile_kind(indicator_id)
+    if kind < 27:
+        return kind - (kind % 9) + (kind % 9 + 1) % 9
+    if kind < 31:
+        return 27 + (kind - 27 + 1) % 4
+    return 31 + (kind - 31 + 1) % 3
+
+
+def _is_dora_kind(kind: int, ctx: HandContext) -> bool:
+    return any(_dora_kind(indicator) == kind for indicator in ctx.dora_indicators)
+
+
+def _kind_counts(tiles: list[int]) -> list[int]:
+    counts = [0] * N_TILE_TYPES
+    for tile_id in tiles:
+        counts[tile_kind(tile_id)] += 1
+    return counts
+
+
+def _is_isolated_kind(kind: int, counts: list[int]) -> bool:
+    if counts[kind] != 1:
+        return False
+    if kind >= 27:
+        return True
+    number = kind % 9
+    base = kind - number
+    for delta in (-2, -1, 1, 2):
+        neighbor = number + delta
+        if 0 <= neighbor <= 8 and counts[base + neighbor]:
+            return False
+    return True
+
+
+def is_early_game(obs: Observation) -> bool:
+    """Return whether this player is still in the opening discards."""
+    rivers = obs.to_dict()["discards"]
+    return len(rivers[obs.player_id]) < EARLY_GAME_OWN_DISCARDS
+
+
+def _early_discard_ranks(
+    discard_tile: int | None,
+    closed_after: list[int],
+    ctx: HandContext,
+    *,
+    early_game: bool,
+) -> tuple[int, int]:
+    """Rank an early-game discard. Lower values are preferred discards."""
+    if discard_tile is None or not early_game:
+        return DEFAULT_DISCARD_RANKS
+
+    kind = tile_kind(discard_tile)
+    if _is_dora_kind(kind, ctx) or _is_yakuhai_kind(kind, ctx):
+        return (1, 3)
+
+    isolated = _is_isolated_kind(kind, _kind_counts([*closed_after, discard_tile]))
+    if kind >= 27:
+        return (0 if isolated else 1, 0)
+    if _is_terminal_kind(kind):
+        return (0 if isolated else 1, 1)
+    return DEFAULT_DISCARD_RANKS
 
 
 def _meld_tiles_for_shanten(meld: Meld) -> list[int]:
@@ -157,6 +233,7 @@ def shape_score(
     ctx: HandContext,
     *,
     discard_tile: int | None = None,
+    early_game: bool = False,
 ) -> Score:
     """Score a 13-tile-equivalent shape. Lower is better."""
     red_penalty = 1 if discard_tile in RED_FIVE_IDS else 0
@@ -165,11 +242,19 @@ def shape_score(
     no_yaku_tenpai = (
         1 if shanten == 0 and not shape_has_yaku_wait(closed, melds, ctx) else 0
     )
+    isolated_rank, class_rank = _early_discard_ranks(
+        discard_tile,
+        closed,
+        ctx,
+        early_game=early_game,
+    )
     return (
         no_yaku_tenpai,
         shanten,
+        isolated_rank,
         -yaku_outs,
         -ukeire(closed, melds, visible),
+        class_rank,
         red_penalty,
     )
 
@@ -191,15 +276,22 @@ def discard_score(obs: Observation, discard_tile: int) -> Score:
         visible_kind_counts(obs),
         context_from_obs(obs),
         discard_tile=discard_tile,
+        early_game=is_early_game(obs),
     )
 
 
+def _efficiency_key(score: Score) -> tuple[int, int, int, int, int]:
+    """Compare actions without early-game discard-class ranks."""
+    no_yaku, shanten, _isolated, yaku_outs, outs, _class_rank, red = score
+    return (no_yaku, shanten, yaku_outs, outs, red)
+
+
 def best_discard(obs: Observation, discards: list[Action]) -> Action:
-    """Choose the legal discard with the best shanten, then ukeire."""
+    """Choose the legal discard with the best shanten, ukeire, and early shape."""
 
     def key(action: Action) -> Score:
         if action.tile is None:
-            return (1, 8, 0, 0, 1)
+            return (1, 8, 1, 0, 0, 2, 1)
         return discard_score(obs, action.tile)
 
     return min(discards, key=key)
@@ -211,6 +303,8 @@ def _best_discard_score_after_call(
     visible: list[int],
     ctx: HandContext,
     claimed_tile: int | None,
+    *,
+    early_game: bool,
 ) -> Score:
     best: Score | None = None
     claimed_kind = tile_kind(claimed_tile) if claimed_tile is not None else None
@@ -224,10 +318,17 @@ def _best_discard_score_after_call(
             continue
         remaining = list(closed)
         remaining.remove(tile_id)
-        score = shape_score(remaining, melds, visible, ctx, discard_tile=tile_id)
+        score = shape_score(
+            remaining,
+            melds,
+            visible,
+            ctx,
+            discard_tile=tile_id,
+            early_game=early_game,
+        )
         if best is None or score < best:
             best = score
-    return best if best is not None else (1, 8, 0, 0, 1)
+    return best if best is not None else (1, 8, 1, 0, 0, 2, 1)
 
 
 def _call_melds(obs: Observation, action: Action) -> tuple[list[int], list[Meld]]:
@@ -279,6 +380,7 @@ def call_score(obs: Observation, action: Action) -> Score:
     closed, melds = _call_melds(obs, action)
     visible = visible_kind_counts(obs)
     ctx = context_from_obs(obs)
+    early_game = is_early_game(obs)
     if action.action_type != ActionType.ANKAN:
         ctx = HandContext(
             player_wind=ctx.player_wind,
@@ -292,13 +394,14 @@ def call_score(obs: Observation, action: Action) -> Score:
         ActionType.DAIMINKAN,
         ActionType.KAKAN,
     ):
-        return shape_score(closed, melds, visible, ctx)
+        return shape_score(closed, melds, visible, ctx, early_game=early_game)
     return _best_discard_score_after_call(
         closed,
         melds,
         visible,
         ctx,
         action.tile,
+        early_game=early_game,
     )
 
 
@@ -382,6 +485,7 @@ def choose_action(obs: Observation) -> Action:
                     player_melds(obs),
                     visible_kind_counts(obs),
                     context_from_obs(obs),
+                    early_game=is_early_game(obs),
                 ),
                 pass_action,
             ),
@@ -391,7 +495,7 @@ def choose_action(obs: Observation) -> Action:
             candidates.append((call_score(obs, call), call))
 
     if candidates:
-        candidates.sort(key=lambda item: item[0])
+        candidates.sort(key=lambda item: _efficiency_key(item[0]))
         return candidates[0][1]
     if pass_action is not None:
         return pass_action
