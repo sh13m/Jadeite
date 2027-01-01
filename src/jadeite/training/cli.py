@@ -8,6 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 import torch
+from dotenv import load_dotenv
 
 from jadeite.model.features import N_PLAYERS
 from jadeite.model.network import ModelConfig
@@ -17,6 +18,7 @@ from jadeite.training.ppo import PPOConfig, PPOTrainer
 from jadeite.training.rollout import Collector
 
 CHECKPOINT_NAME = "latest.pt"
+WEIGHTS_DIR_VARIABLE = "JADEITE_WEIGHTS_DIR"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -27,7 +29,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Train the field-attention model by PPO self-play.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--run-dir", type=Path, default=Path("runs/field-ppo"))
+    parser.add_argument(
+        "--run-dir",
+        type=Path,
+        default=Path("runs/field-ppo"),
+        help=f"relative paths start from {WEIGHTS_DIR_VARIABLE} when it is set",
+    )
     parser.add_argument("--resume", action="store_true", help="continue --run-dir")
     parser.add_argument("--iterations", type=int, default=1000, help="total to reach")
     parser.add_argument("--device", default="auto", help="auto, cuda or cpu")
@@ -59,6 +66,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if getattr(args, name) < 1:
             parser.error(f"--{name} must be at least 1")
     return args
+
+
+def resolve_run_dir(run_dir: Path) -> Path:
+    """Place a relative run directory inside the weights repository, if set."""
+    weights_dir = os.environ.get(WEIGHTS_DIR_VARIABLE)
+    if not weights_dir or run_dir.is_absolute():
+        return run_dir
+    root = Path(weights_dir).expanduser()
+    # A typo here would otherwise scatter checkpoints into a new directory.
+    if not root.is_dir():
+        raise SystemExit(f"{WEIGHTS_DIR_VARIABLE} is not a directory: {root}")
+    return root / run_dir
 
 
 def pick_device(name: str) -> torch.device:
@@ -98,7 +117,7 @@ def train(args: argparse.Namespace) -> None:
     device = pick_device(args.device)
     torch.manual_seed(args.seed)
     torch.set_float32_matmul_precision("high")
-    run_dir: Path = args.run_dir
+    run_dir = resolve_run_dir(args.run_dir)
     checkpoint_path = run_dir / CHECKPOINT_NAME
     if checkpoint_path.exists() and not args.resume:
         raise SystemExit(f"{checkpoint_path} exists; pass --resume or a new --run-dir")
@@ -130,6 +149,7 @@ def train(args: argparse.Namespace) -> None:
     log_path = run_dir / "log.jsonl"
     parameters = sum(p.numel() for p in trainer.actor.parameters())
     print(f"device={device} actor_parameters={parameters:,} {model}", flush=True)
+    print(f"run_dir={run_dir}", flush=True)
 
     # A resumed run must not replay the walls it started with.
     seed = args.seed + start * 1_000_003 % 500_000_000
@@ -181,6 +201,7 @@ def train(args: argparse.Namespace) -> None:
 
 def main() -> None:
     """Train until done or interrupted."""
+    load_dotenv()
     try:
         train(parse_args())
     except KeyboardInterrupt:

@@ -48,6 +48,8 @@ uv run jadeite-train --run-dir runs/field-ppo --iterations 1000
 uv run jadeite-train --run-dir runs/field-ppo --iterations 2000 --resume
 ```
 
+Set `JADEITE_WEIGHTS_DIR` in `.env` to keep runs in a separate repository. Relative `--run-dir` paths then start from that directory, and from the current directory otherwise.
+
 Each run directory holds `latest.pt` and `log.jsonl`. An average rank below 2.5 beats the heuristic. Use `--device cpu` without a GPU, and `--help` for the other settings.
 
 ## License
