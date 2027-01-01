@@ -783,13 +783,10 @@ def call_has_yaku(
 
 
 def choose_action(obs: Observation) -> Action:
-    """Pick a legal action by win, riichi, then tile efficiency."""
+    """Pick a legal action by win, fold, riichi, then tile efficiency."""
     actions = obs.legal_actions()
     for action in actions:
         if action.action_type in (ActionType.TSUMO, ActionType.RON):
-            return action
-    for action in actions:
-        if action.action_type == ActionType.RIICHI:
             return action
 
     discards = [
@@ -813,6 +810,28 @@ def choose_action(obs: Observation) -> Action:
     )
 
     decision = _decision_state(obs, actions)
+    from jadeite.model.defense import safest_discard, should_fold
+
+    if should_fold(
+        obs,
+        discards,
+        state=decision.state,
+        ctx=decision.ctx,
+    ):
+        if discards:
+            return safest_discard(
+                obs,
+                discards,
+                state=decision.state,
+                decision=decision,
+            )
+        if pass_action is not None:
+            return pass_action
+
+    for action in actions:
+        if action.action_type == ActionType.RIICHI:
+            return action
+
     candidates: list[tuple[Score, Action]] = []
     if discards:
         score, discard = _best_discard_choice(discards, decision)
