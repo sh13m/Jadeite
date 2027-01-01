@@ -10,11 +10,11 @@ class JadeiteAgent:
 
     def __init__(
         self,
-        pid: int,
+        player_id: int,
         model: Any | None = None,  # noqa: ANN401
     ) -> None:
         """Initialize the agent."""
-        self.pid = pid
+        self.player_id = player_id
         self.model = model
 
     def act(self, obs: Observation) -> Action:
