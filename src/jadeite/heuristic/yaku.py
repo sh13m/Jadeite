@@ -14,7 +14,7 @@ from riichienv import (
     WinResult,
 )
 
-from jadeite.heuristic.shapes import chiitoi_shanten
+from jadeite.heuristic.shapes import chiitoi_shanten_from_counts
 from jadeite.heuristic.tiles import (
     RED_FIVE_IDS,
     calc_shanten,
@@ -335,8 +335,12 @@ def _held_dora_han(closed: list[int], melds: list[Meld], ctx: HandContext) -> in
     return han
 
 
-def _pair_fu(closed: list[int], ctx: HandContext) -> int:
-    counts = kind_counts(closed)
+def _pair_fu(
+    closed: list[int],
+    ctx: HandContext,
+    counts: list[int] | None = None,
+) -> int:
+    counts = kind_counts(closed) if counts is None else counts
     fu = 0
     for kind, count in enumerate(counts):
         if count < 2:
@@ -348,12 +352,19 @@ def _pair_fu(closed: list[int], ctx: HandContext) -> int:
     return fu
 
 
-def _estimated_han(closed: list[int], melds: list[Meld], ctx: HandContext) -> int:
+def _estimated_han(
+    closed: list[int],
+    melds: list[Meld],
+    ctx: HandContext,
+    counts: list[int] | None = None,
+) -> int:
     tiles = _all_tiles(closed, melds)
+    counts = kind_counts(closed) if counts is None else counts
     han = _held_dora_han(closed, melds, ctx)
     if _is_menzen(melds) and ctx.riichi:
         han += 1
-    if _is_menzen(melds) and chiitoi_shanten(closed, melds) <= 1:
+    chiitoi = 8 if melds else chiitoi_shanten_from_counts(counts)
+    if _is_menzen(melds) and chiitoi <= 1:
         han += 2
     if ctx.kuitan and is_tanyao(closed, melds):
         han += 1
@@ -376,17 +387,21 @@ def _estimated_han(closed: list[int], melds: list[Meld], ctx: HandContext) -> in
                 han += 1
             if kind == 27 + ctx.round_wind:
                 han += 1
-    if _is_toitoi_path(closed, melds) and all(
+    if _is_toitoi_path(closed, melds, counts) and all(
         meld.meld_type != MeldType.Chi for meld in melds
     ):
-        counts = kind_counts(closed)
         if all(count != 1 for count in counts):
             han += 2
     return han
 
 
-def _estimated_fu(closed: list[int], melds: list[Meld], ctx: HandContext) -> int:
-    fu = 20 + sum(_meld_fu(meld) for meld in melds) + _pair_fu(closed, ctx)
+def _estimated_fu(
+    closed: list[int],
+    melds: list[Meld],
+    ctx: HandContext,
+    counts: list[int] | None = None,
+) -> int:
+    fu = 20 + sum(_meld_fu(meld) for meld in melds) + _pair_fu(closed, ctx, counts)
     if not _is_menzen(melds):
         fu += 10
     return max(fu, 30 if not _is_menzen(melds) else 20)
@@ -404,8 +419,9 @@ def _estimated_han_fu_points(
     melds: list[Meld],
     ctx: HandContext,
 ) -> tuple[int, int, int]:
-    han = _estimated_han(closed, melds, ctx)
-    fu = _estimated_fu(closed, melds, ctx)
+    counts = kind_counts(closed)
+    han = _estimated_han(closed, melds, ctx, counts)
+    fu = _estimated_fu(closed, melds, ctx, counts)
     return (_points_from_han_fu(han, fu, is_oya=ctx.is_oya), han, fu)
 
 
@@ -481,10 +497,15 @@ def _is_honitsu(tiles: list[int]) -> bool:
     return len(suits) == 1
 
 
-def _is_toitoi_path(closed: list[int], melds: list[Meld]) -> bool:
+def _is_toitoi_path(
+    closed: list[int],
+    melds: list[Meld],
+    counts: list[int] | None = None,
+) -> bool:
     if any(meld.meld_type == MeldType.Chi for meld in melds):
         return False
-    singles = sum(1 for count in kind_counts(closed) if count == 1)
+    counts = kind_counts(closed) if counts is None else counts
+    singles = sum(1 for count in counts if count == 1)
     return singles <= 2
 
 

@@ -99,6 +99,7 @@ def choose_action(obs: Observation) -> Action:
                     decision.ctx,
                     early_game=decision.early_game,
                     meld_tiles=decision.meld_tiles,
+                    plan=decision.plan,
                 ),
                 pass_action,
             ),

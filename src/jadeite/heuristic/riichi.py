@@ -41,6 +41,7 @@ def _dama_wait_stats(
     closed: list[int],
     decision: DecisionState,
     ctx: HandContext,
+    discard_key: tuple[int, bool],
 ) -> tuple[int, int, int] | None:
     evaluator = HandEvaluator(list(closed), list(decision.melds))
     if not evaluator.is_tenpai():
@@ -53,14 +54,15 @@ def _dama_wait_stats(
     if not waits:
         return None
     remaining = sum(max(0, 4 - decision.visible[wait]) for wait in waits)
-    points, _, _ = shape_han_fu_points(
+    value = shape_han_fu_points(
         closed,
         decision.melds,
         decision.visible,
         ctx,
         shanten=0,
     )
-    return remaining, len(waits), points
+    decision.tenpai_values[discard_key] = value
+    return remaining, len(waits), value[0]
 
 
 def _best_dama_shape(
@@ -81,6 +83,7 @@ def _best_dama_shape(
             _closed_without(decision.hand, action.tile),
             decision,
             ctx,
+            key,
         )
         if stats is None:
             continue
