@@ -53,6 +53,8 @@ uv run jadeite-train --run-dir runs/field-ppo --iterations 2000 --resume
 
 The first 50 iterations imitate the heuristic by default. Change that with `--imitation N`, or use `--imitation 0` for no imitation. They count towards `--iterations`, and a resumed run keeps the value it started with.
 
+Every 50 iterations, the policy plays 1000 games against three heuristic players to measure its strength. It does not learn from these games. Change how often with `--eval-every N` (0 to disable) and how many with `--eval-games N`. Fewer games are faster but give a noisier rank, which makes `best.pt` less reliable.
+
 Set `JADEITE_WEIGHTS_DIR` in `.env` to keep runs in a separate repository. Relative `--run-dir` paths then start from that directory, and from the current directory otherwise.
 
 Each run directory holds `latest.pt` to resume from, `best.pt` with the best evaluation so far, and `log.jsonl`. An average rank below 2.5 beats the heuristic. Use `--device cpu` without a GPU, and `--help` for the other settings.

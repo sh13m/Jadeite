@@ -82,7 +82,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=50,
         help="iterations between heuristic matches, 0 to disable",
     )
-    parser.add_argument("--eval-games", type=int, default=400)
+    parser.add_argument(
+        "--eval-games",
+        type=int,
+        default=1000,
+        help="games per heuristic match, more gives a less noisy rank",
+    )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
     if args.imitation < 0:
