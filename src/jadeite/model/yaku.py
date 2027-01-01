@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from riichienv import ActionType, Conditions, HandEvaluator, Meld, Observation
+from riichienv import ActionType, Conditions, HandEvaluator, Meld, MeldType, Observation
 
 RED_FIVE_IDS = frozenset({16, 52, 88})
 
@@ -146,3 +146,58 @@ def shape_has_yaku_wait(
         return False
     waits = evaluator.get_waits()
     return any(wait_has_yaku(closed, melds, wait, ctx) for wait in waits)
+
+
+def _kind_counts(tiles: list[int]) -> list[int]:
+    counts = [0] * 34
+    for tile_id in tiles:
+        counts[tile_id // 4] += 1
+    return counts
+
+
+def _is_yakuhai_kind(kind: int, ctx: HandContext) -> bool:
+    if kind >= 31:
+        return True
+    return kind in {27 + ctx.player_wind, 27 + ctx.round_wind}
+
+
+def _has_yakuhai_meld(melds: list[Meld], ctx: HandContext) -> bool:
+    for meld in melds:
+        if meld.meld_type == MeldType.Chi or not meld.tiles:
+            continue
+        if _is_yakuhai_kind(meld.tiles[0] // 4, ctx):
+            return True
+    return False
+
+
+def _is_honitsu(tiles: list[int]) -> bool:
+    suits = {(tile_id // 4) // 9 for tile_id in tiles if tile_id // 4 < 27}
+    return len(suits) == 1
+
+
+def _is_toitoi_path(closed: list[int], melds: list[Meld]) -> bool:
+    if any(meld.meld_type == MeldType.Chi for meld in melds):
+        return False
+    singles = sum(1 for count in _kind_counts(closed) if count == 1)
+    return singles <= 2
+
+
+def has_open_yaku_path(
+    closed: list[int],
+    melds: list[Meld],
+    ctx: HandContext,
+) -> bool:
+    """Return whether an open hand still has a usable yaku."""
+    tiles = _all_tiles(closed, melds)
+    if _has_yakuhai_meld(melds, ctx):
+        return True
+    if ctx.kuitan and is_tanyao(closed, melds):
+        return True
+    if _is_honitsu(tiles):
+        return True
+    if _is_toitoi_path(closed, melds):
+        return True
+    evaluator = HandEvaluator(list(closed), list(melds))
+    if evaluator.is_tenpai():
+        return shape_has_yaku_wait(closed, melds, ctx)
+    return False

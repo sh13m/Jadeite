@@ -12,6 +12,7 @@ from riichienv import (
 from jadeite.model.yaku import (
     HandContext,
     context_from_obs,
+    has_open_yaku_path,
     shape_has_yaku_wait,
     wait_has_yaku,
     winning_tile_has_yaku,
@@ -301,6 +302,43 @@ def call_score(obs: Observation, action: Action) -> Score:
     )
 
 
+def _open_call_context(obs: Observation) -> HandContext:
+    ctx = context_from_obs(obs)
+    return HandContext(
+        player_wind=ctx.player_wind,
+        round_wind=ctx.round_wind,
+        dora_indicators=ctx.dora_indicators,
+        riichi=False,
+        kuitan=ctx.kuitan,
+    )
+
+
+def call_has_yaku(obs: Observation, action: Action) -> bool:
+    """Return whether an open call still leaves a yaku in the hand."""
+    if action.action_type == ActionType.ANKAN:
+        return True
+
+    closed, melds = _call_melds(obs, action)
+    ctx = _open_call_context(obs)
+    if action.action_type not in (ActionType.CHI, ActionType.PON):
+        return has_open_yaku_path(closed, melds, ctx)
+
+    claimed_kind = tile_kind(action.tile) if action.tile is not None else None
+    seen_kinds: set[int] = set()
+    for tile_id in closed:
+        kind = tile_kind(tile_id)
+        if kind in seen_kinds:
+            continue
+        seen_kinds.add(kind)
+        if claimed_kind is not None and kind == claimed_kind:
+            continue
+        remaining = list(closed)
+        remaining.remove(tile_id)
+        if has_open_yaku_path(remaining, melds, ctx):
+            return True
+    return False
+
+
 def choose_action(obs: Observation) -> Action:
     """Pick a legal action by win, riichi, then tile efficiency."""
     actions = obs.legal_actions()
@@ -349,7 +387,8 @@ def choose_action(obs: Observation) -> Action:
             ),
         )
     for call in calls:
-        candidates.append((call_score(obs, call), call))
+        if call_has_yaku(obs, call):
+            candidates.append((call_score(obs, call), call))
 
     if candidates:
         candidates.sort(key=lambda item: item[0])
