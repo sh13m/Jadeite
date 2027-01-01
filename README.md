@@ -34,6 +34,22 @@ uv run jadeite-client --mode ranked --loop 10
 
 The client reads `RIICHI_BOT_TOKEN` from the environment or `.env`. See RiichiLab's [validation](https://riichi.dev/docs/validation) and [ranked](https://riichi.dev/docs/ranked) docs.
 
+## Training
+
+`jadeite-train` trains a field-attention policy by PPO self-play. It is separate from the client, which still plays the heuristic.
+
+```bash
+uv sync --group train
+
+# Train, scoring the policy against three heuristic players as it goes
+uv run jadeite-train --run-dir runs/field-ppo --iterations 1000
+
+# Continue to a higher total
+uv run jadeite-train --run-dir runs/field-ppo --iterations 2000 --resume
+```
+
+Each run directory holds `latest.pt` and `log.jsonl`. An average rank below 2.5 beats the heuristic. Use `--device cpu` without a GPU, and `--help` for the other settings.
+
 ## License
 
 [![AGPL-3.0-or-later](assets/agpl.png)](LICENSE)
