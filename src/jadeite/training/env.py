@@ -12,7 +12,7 @@ from numpy.typing import NDArray
 from riichienv import Action, Action3P, Observation, RiichiEnv
 
 from jadeite.heuristic import choose_action
-from jadeite.model.actions import N_ACTIONS, legal_actions_by_id
+from jadeite.model.actions import N_ACTIONS, action_id, legal_actions_by_id
 from jadeite.model.features import (
     N_GLOBAL_FEATURES,
     N_HIDDEN_FEATURES,
@@ -70,6 +70,7 @@ class Decisions(NamedTuple):
     mask: BoolArray  # (n, N_ACTIONS)
     hidden: FloatArray  # (n, N_TILES, N_HIDDEN_FEATURES)
     slots: NDArray[np.int64]  # (n,)
+    expert: NDArray[np.int64]  # (n,) the heuristic's action, or -1 if not asked for
     rewards: NDArray[np.float32]  # (envs * 4,)
     dones: BoolArray  # (envs * 4,)
     results: list[GameResult]
@@ -117,10 +118,18 @@ class _Table:
 class EnvBatch:
     """Play several games side by side in this process."""
 
-    def __init__(self, games: Iterator[Game], envs: int, reward: RewardConfig) -> None:
-        """Start the first `envs` games."""
+    def __init__(
+        self,
+        games: Iterator[Game],
+        envs: int,
+        reward: RewardConfig,
+        *,
+        expert: bool = False,
+    ) -> None:
+        """Start the first `envs` games. `expert` adds the heuristic's choices."""
         self.games = games
         self.reward = reward
+        self.expert = expert
         self.tables: list[_Table | None] = [None] * envs
         self.rewards = np.zeros((envs, N_PLAYERS), dtype=np.float32)
         self.dones = np.zeros((envs, N_PLAYERS), dtype=np.bool_)
@@ -187,16 +196,20 @@ class EnvBatch:
         mask = np.empty((n, N_ACTIONS), dtype=np.bool_)
         hidden = np.empty((n, N_TILES, N_HIDDEN_FEATURES), dtype=np.float16)
         slots = np.empty(n, dtype=np.int64)
+        expert = np.full(n, -1, dtype=np.int64)
         for row, (slot, obs, env) in enumerate(waiting):
             tiles[row], table_state[row], mask[row] = encode_observation(obs)
             hidden[row] = encode_hidden_hands(env.hands, obs.player_id)
             slots[row] = slot
+            if self.expert:
+                expert[row] = action_id(choose_action(obs))
         return Decisions(
             tiles,
             table_state,
             mask,
             hidden,
             slots,
+            expert,
             self.rewards.reshape(-1).copy(),
             self.dones.reshape(-1).copy(),
             self.results,
@@ -210,6 +223,7 @@ def _run_worker(
     seed_step: int,
     envs: int,
     reward: RewardConfig,
+    expert: bool,
 ) -> None:
     """Serve one `EnvBatch` until told to stop."""
     source = (
@@ -218,7 +232,7 @@ def _run_worker(
         else (Game(seed) for seed in count(first_seed, seed_step))
     )
     try:
-        batch = EnvBatch(source, envs, reward)
+        batch = EnvBatch(source, envs, reward, expert=expert)
         connection.send(batch.decisions())
         while (actions := connection.recv()) is not None:
             connection.send(batch.step(actions))
@@ -240,6 +254,7 @@ class WorkerPool:
         *,
         games: list[Game] | None = None,
         seed: int = 0,
+        expert: bool = False,
     ) -> None:
         """Start the workers and wait for their first decisions."""
         workers = min(workers, envs)
@@ -261,6 +276,7 @@ class WorkerPool:
                     workers,
                     worker_envs,
                     reward,
+                    expert,
                 ),
                 daemon=True,
             )
@@ -287,6 +303,7 @@ class WorkerPool:
                     for part, offset in zip(parts, self.slot_offsets, strict=True)
                 ],
             ),
+            np.concatenate([part.expert for part in parts]),
             np.concatenate([part.rewards for part in parts]),
             np.concatenate([part.dones for part in parts]),
             [result for part in parts for result in part.results],

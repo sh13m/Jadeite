@@ -91,8 +91,12 @@ class Collector:
         self.pool = pool
         self.carry: Rollout | None = None
 
-    def collect(self, actor: Actor, steps: int) -> Rollout:
-        """Play `steps` steps in every environment."""
+    def collect(self, actor: Actor | None, steps: int) -> Rollout:
+        """Play `steps` steps in every environment.
+
+        Without an actor, play the heuristic's choices. The pool must supply them,
+        and the log-probabilities are then meaningless.
+        """
         slot_count = self.pool.envs * N_PLAYERS
         capacity = (steps + 1) * slot_count
         rewards = np.zeros(capacity, dtype=np.float32)
@@ -123,12 +127,16 @@ class Collector:
 
         for _ in range(steps):
             now = self.pool.current
-            chosen, chosen_log_probs = sample_actions(
-                actor,
-                now.tiles,
-                now.table,
-                now.mask,
-            )
+            if actor is None:
+                chosen = now.expert
+                chosen_log_probs = np.zeros(len(chosen), dtype=np.float32)
+            else:
+                chosen, chosen_log_probs = sample_actions(
+                    actor,
+                    now.tiles,
+                    now.table,
+                    now.mask,
+                )
             tiles.append(now.tiles)
             table.append(now.table)
             mask.append(now.mask)

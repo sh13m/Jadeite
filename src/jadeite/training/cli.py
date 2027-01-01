@@ -4,7 +4,7 @@ import argparse
 import json
 import os
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import torch
@@ -18,7 +18,17 @@ from jadeite.training.ppo import PPOConfig, PPOTrainer
 from jadeite.training.rollout import Collector
 
 CHECKPOINT_NAME = "latest.pt"
+BEST_NAME = "best.pt"
 WEIGHTS_DIR_VARIABLE = "JADEITE_WEIGHTS_DIR"
+
+
+@dataclass
+class Progress:
+    """How far a run has come. Saved with every checkpoint."""
+
+    imitation: int  # iterations spent imitating before PPO starts
+    iteration: int = 0
+    best_rank: float = float("inf")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -37,6 +47,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--resume", action="store_true", help="continue --run-dir")
     parser.add_argument("--iterations", type=int, default=1000, help="total to reach")
+    parser.add_argument(
+        "--imitation",
+        type=int,
+        default=50,
+        help="iterations that copy the heuristic before PPO, 0 to start from scratch; "
+        "a resumed run keeps its original value",
+    )
     parser.add_argument("--device", default="auto", help="auto, cuda or cpu")
     parser.add_argument("--envs", type=int, default=256, help="parallel games")
     parser.add_argument(
@@ -54,6 +71,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--minibatch", type=int, default=ppo.minibatch)
     parser.add_argument("--entropy", type=float, default=ppo.entropy)
     parser.add_argument(
+        "--target-kl",
+        type=float,
+        default=ppo.target_kl,
+        help="policy change PPO aims for per iteration",
+    )
+    parser.add_argument(
         "--eval-every",
         type=int,
         default=50,
@@ -62,6 +85,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--eval-games", type=int, default=400)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
+    if args.imitation < 0:
+        parser.error("--imitation must not be negative")
     for name in ("iterations", "envs", "workers", "steps", "epochs", "minibatch"):
         if getattr(args, name) < 1:
             parser.error(f"--{name} must be at least 1")
@@ -97,13 +122,13 @@ def save_checkpoint(
     path: Path,
     trainer: PPOTrainer,
     model: ModelConfig,
-    iteration: int,
+    progress: Progress,
 ) -> None:
     """Write a checkpoint without ever leaving a partial file behind."""
     temporary = path.with_suffix(".tmp")
     torch.save(
         {
-            "iteration": iteration,
+            **asdict(progress),
             "model": asdict(model),
             "trainer": trainer.state_dict(),
         },
@@ -123,17 +148,23 @@ def train(args: argparse.Namespace) -> None:
         raise SystemExit(f"{checkpoint_path} exists; pass --resume or a new --run-dir")
 
     model = ModelConfig(width=args.width, layers=args.layers, heads=args.heads)
-    start = 0
+    progress = Progress(imitation=args.imitation)
     checkpoint = None
     if args.resume:
         checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
         model = ModelConfig(**checkpoint["model"])
-        start = checkpoint["iteration"]
+        progress = Progress(
+            # Checkpoints from before the warm start existed never imitated.
+            imitation=checkpoint.get("imitation", 0),
+            iteration=checkpoint["iteration"],
+            best_rank=checkpoint.get("best_rank", float("inf")),
+        )
     config = PPOConfig(
         learning_rate=args.learning_rate,
         epochs=args.epochs,
         minibatch=args.minibatch,
         entropy=args.entropy,
+        target_kl=args.target_kl,
     )
     trainer = PPOTrainer(model, config, device)
     if checkpoint is not None:
@@ -146,39 +177,77 @@ def train(args: argparse.Namespace) -> None:
             ) from exc
 
     run_dir.mkdir(parents=True, exist_ok=True)
-    log_path = run_dir / "log.jsonl"
     parameters = sum(p.numel() for p in trainer.actor.parameters())
     print(f"device={device} actor_parameters={parameters:,} {model}", flush=True)
     print(f"run_dir={run_dir}", flush=True)
+    if progress.iteration < progress.imitation:
+        train_phase(args, trainer, model, progress, run_dir, imitating=True)
+    if progress.iteration == progress.imitation:
+        trainer.begin_ppo()
+    train_phase(args, trainer, model, progress, run_dir, imitating=False)
 
-    # A resumed run must not replay the walls it started with.
-    seed = args.seed + start * 1_000_003 % 500_000_000
-    with WorkerPool(args.envs, args.workers, RewardConfig(), seed=seed) as pool:
+
+def train_phase(
+    args: argparse.Namespace,
+    trainer: PPOTrainer,
+    model: ModelConfig,
+    progress: Progress,
+    run_dir: Path,
+    *,
+    imitating: bool,
+) -> None:
+    """Imitate the heuristic up to the warm start's end, or run PPO to the end."""
+    end = args.iterations
+    if imitating:
+        end = min(end, progress.imitation)
+    if progress.iteration >= end:
+        return
+    # A later phase or a resumed run must not replay the walls already used.
+    seed = args.seed + progress.iteration * 1_000_003 % 500_000_000
+    with WorkerPool(
+        args.envs,
+        args.workers,
+        RewardConfig(),
+        seed=seed,
+        expert=imitating,
+    ) as pool:
         collector = Collector(pool)
-        for iteration in range(start + 1, args.iterations + 1):
+        slots = args.envs * N_PLAYERS
+        for iteration in range(progress.iteration + 1, end + 1):
             began = time.perf_counter()
-            rollout = collector.collect(trainer.actor, args.steps)
-            collected = time.perf_counter()
-            metrics = trainer.update(rollout, args.envs * N_PLAYERS)
+            if imitating:
+                rollout = collector.collect(None, args.steps)
+                collected = time.perf_counter()
+                metrics = trainer.imitate(rollout, slots)
+            else:
+                rollout = collector.collect(trainer.actor, args.steps)
+                collected = time.perf_counter()
+                metrics = trainer.update(rollout, slots)
             finished = time.perf_counter()
+            progress.iteration = iteration
             decisions = len(rollout) - int(rollout.unresolved.sum())
             record: dict[str, object] = {
                 "iteration": iteration,
+                "phase": "imitation" if imitating else "ppo",
                 "decisions": decisions,
                 "decisions_per_second": decisions / (finished - began),
                 "collect_seconds": collected - began,
                 "update_seconds": finished - collected,
                 **metrics,
             }
+            shown = ("accuracy",) if imitating else ("entropy", "kl", "actor_rate")
             print(
-                f"[{iteration}] {decisions / (finished - began):,.0f} decisions/s "
+                f"[{iteration}] {record['phase']} "
+                f"{decisions / (finished - began):,.0f} decisions/s "
                 f"(collect {collected - began:.1f}s, "
-                f"update {finished - collected:.1f}s)"
-                f" entropy={metrics['entropy']:.3f} kl={metrics['kl']:.4f}"
-                f" explained_variance={metrics['explained_variance']:.3f}",
+                f"update {finished - collected:.1f}s) "
+                + " ".join(
+                    f"{name}={metrics[name]:.3g}"
+                    for name in (*shown, "explained_variance")
+                ),
                 flush=True,
             )
-            last = iteration == args.iterations
+            last = iteration == end
             if args.eval_every and (iteration % args.eval_every == 0 or last):
                 result = evaluate(
                     trainer.actor,
@@ -187,16 +256,20 @@ def train(args: argparse.Namespace) -> None:
                     args.workers,
                 )
                 record["evaluation"] = result._asdict()
+                improved = result.average_rank < progress.best_rank
                 print(
                     f"[{iteration}] vs heuristic: rank {result.average_rank:.3f} "
                     f"± {result.rank_error:.3f}, score {result.average_score:,.0f} "
-                    f"({result.games} games)",
+                    f"({result.games} games){' best so far' if improved else ''}",
                     flush=True,
                 )
-                save_checkpoint(checkpoint_path, trainer, model, iteration)
+                if improved:
+                    progress.best_rank = result.average_rank
+                    save_checkpoint(run_dir / BEST_NAME, trainer, model, progress)
+                save_checkpoint(run_dir / CHECKPOINT_NAME, trainer, model, progress)
             elif iteration % 10 == 0 or last:
-                save_checkpoint(checkpoint_path, trainer, model, iteration)
-            append_log(log_path, record)
+                save_checkpoint(run_dir / CHECKPOINT_NAME, trainer, model, progress)
+            append_log(run_dir / "log.jsonl", record)
 
 
 def main() -> None:

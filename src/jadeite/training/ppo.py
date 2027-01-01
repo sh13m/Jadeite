@@ -1,5 +1,10 @@
-"""Proximal Policy Optimization with a critic that sees every hand."""
+"""Proximal Policy Optimization with a critic that sees every hand.
 
+Training can start by imitating the heuristic, which also fits the critic to
+games of that strength, so PPO does not begin with meaningless advantages.
+"""
+
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import numpy as np
@@ -22,6 +27,27 @@ class PPOConfig:
     entropy: float = 0.01
     trace: float = 0.95
     max_grad_norm: float = 1.0
+    # PPO adjusts the actor's learning rate to change the policy by about this much
+    # per iteration. A confident policy needs far smaller steps than a random one.
+    target_kl: float = 0.01
+    initial_actor_rate: float = 5e-5
+    min_actor_rate: float = 1e-6
+
+
+@dataclass
+class _Batch:
+    """A rollout on the training device, with its critic targets."""
+
+    tiles: Tensor
+    table: Tensor
+    mask: Tensor
+    hidden: Tensor
+    actions: Tensor
+    log_probs: Tensor
+    advantages: Tensor
+    returns: Tensor
+    rows: Tensor  # decisions whose outcome is known
+    explained_variance: float
 
 
 class PPOTrainer:
@@ -38,19 +64,34 @@ class PPOTrainer:
         self.device = device
         self.actor = Actor(model).to(device)
         self.critic = Critic(model).to(device)
-        fused = device.type == "cuda"
-        self.actor_optimizer = torch.optim.Adam(
-            self.actor.parameters(),
-            lr=config.learning_rate,
+        self.actor_optimizer = self._optimizer(self.actor, config.learning_rate)
+        self.critic_optimizer = self._optimizer(self.critic, config.learning_rate)
+
+    def _optimizer(self, network: nn.Module, rate: float) -> torch.optim.Adam:
+        return torch.optim.Adam(
+            network.parameters(),
+            lr=rate,
             eps=1e-5,
-            fused=fused,
+            fused=self.device.type == "cuda",
         )
-        self.critic_optimizer = torch.optim.Adam(
-            self.critic.parameters(),
-            lr=config.learning_rate,
-            eps=1e-5,
-            fused=fused,
+
+    def begin_ppo(self) -> None:
+        """Forget the imitation's momentum and start with small policy steps."""
+        self.actor_optimizer = self._optimizer(
+            self.actor,
+            self.config.initial_actor_rate,
         )
+
+    def _adapt_actor_rate(self, kl: float) -> float:
+        """Steer the next update towards the target KL. Return the rate just used."""
+        config = self.config
+        (group,) = self.actor_optimizer.param_groups
+        used: float = group["lr"]
+        if kl > 2 * config.target_kl:
+            group["lr"] = max(used / 1.5, config.min_actor_rate)
+        elif kl < config.target_kl / 2:
+            group["lr"] = min(used * 1.5, config.learning_rate)
+        return used
 
     def state_dict(self) -> dict[str, object]:
         """Return everything needed to resume."""
@@ -86,17 +127,13 @@ class PPOTrainer:
         nn.utils.clip_grad_norm_(network.parameters(), self.config.max_grad_norm)
         optimizer.step()
 
-    def update(self, rollout: Rollout, slot_count: int) -> dict[str, float]:
-        """Train on every resolved decision and return averaged metrics."""
+    def _prepare(self, rollout: Rollout, slot_count: int) -> _Batch:
+        """Move a rollout to the device and compute advantages and returns."""
         config = self.config
         device = self.device
         tiles = torch.from_numpy(rollout.tiles).to(device)
         table = torch.from_numpy(rollout.table).to(device)
-        mask = torch.from_numpy(rollout.mask).to(device)
         hidden = torch.from_numpy(rollout.hidden).to(device)
-        actions = torch.from_numpy(rollout.actions).to(device)
-        old_log_probs = torch.from_numpy(rollout.log_probs).to(device)
-
         with torch.inference_mode(), self._autocast():
             values = torch.cat(
                 [
@@ -110,64 +147,102 @@ class PPOTrainer:
                 ],
             )
         old_values = values.cpu().numpy()
-        advantages_np = compute_advantages(
-            rollout,
-            old_values,
-            slot_count,
-            config.trace,
+        advantages = compute_advantages(rollout, old_values, slot_count, config.trace)
+        returns = advantages + old_values
+        rows = np.flatnonzero(~rollout.unresolved)
+        unexplained = advantages[rows].var() / (returns[rows].var() + 1e-8)
+        return _Batch(
+            tiles=tiles,
+            table=table,
+            mask=torch.from_numpy(rollout.mask).to(device),
+            hidden=hidden,
+            actions=torch.from_numpy(rollout.actions).to(device),
+            log_probs=torch.from_numpy(rollout.log_probs).to(device),
+            advantages=torch.from_numpy(advantages).to(device),
+            returns=torch.from_numpy(returns).to(device),
+            rows=torch.from_numpy(rows).to(device),
+            explained_variance=float(1 - unexplained),
         )
-        trainable = np.flatnonzero(~rollout.unresolved)
-        returns_np = advantages_np + old_values
-        residual = advantages_np[trainable].var()
-        spread = returns_np[trainable].var()
-        advantages = torch.from_numpy(advantages_np).to(device)
-        returns = torch.from_numpy(returns_np).to(device)
-        rows = torch.from_numpy(trainable).to(device)
 
-        totals = torch.zeros(5, device=device)
-        batches = 0
-        for _ in range(config.epochs):
-            order = rows[torch.randperm(len(rows), device=device)]
-            for index in order.split(config.minibatch):
-                if len(index) < 2:
-                    continue
-                batch_tiles = tiles[index].float()
-                batch_table = table[index].float()
-                with self._autocast():
-                    log_probs = self.actor(batch_tiles, batch_table, mask[index])
-                    predicted = self.critic(
-                        batch_tiles,
-                        batch_table,
-                        hidden[index].float(),
-                    )
-                chosen = log_probs.gather(1, actions[index, None]).squeeze(1)
-                log_ratio = chosen - old_log_probs[index]
-                ratio = log_ratio.exp()
-                advantage = advantages[index]
-                advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
-                clipped = ratio.clamp(1 - config.clip, 1 + config.clip)
-                policy_loss = -torch.min(ratio * advantage, clipped * advantage).mean()
-                # Illegal actions have probability zero and contribute nothing.
-                entropy = -(log_probs.exp() * log_probs).sum(dim=-1).mean()
-                value_loss = F.mse_loss(predicted, returns[index])
+    def _minibatches(self, batch: _Batch) -> Iterator[Tensor]:
+        """Yield shuffled row indices for every epoch."""
+        for _ in range(self.config.epochs):
+            order = torch.randperm(len(batch.rows), device=self.device)
+            for index in batch.rows[order].split(self.config.minibatch):
+                if len(index) > 1:
+                    yield index
 
-                self._step(
-                    policy_loss - config.entropy * entropy,
-                    self.actor,
-                    self.actor_optimizer,
-                )
-                self._step(value_loss, self.critic, self.critic_optimizer)
+    def _forward(self, batch: _Batch, index: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Return all log-probabilities, the chosen ones, and the value loss."""
+        tiles = batch.tiles[index].float()
+        table = batch.table[index].float()
+        with self._autocast():
+            log_probs: Tensor = self.actor(tiles, table, batch.mask[index])
+            values: Tensor = self.critic(tiles, table, batch.hidden[index].float())
+        chosen = log_probs.gather(1, batch.actions[index, None]).squeeze(1)
+        return log_probs, chosen, F.mse_loss(values, batch.returns[index])
 
-                with torch.no_grad():
-                    kl = (ratio - 1 - log_ratio).mean()
-                    clip_fraction = ((ratio - 1).abs() > config.clip).float().mean()
-                    totals += torch.stack(
-                        (policy_loss, value_loss, entropy, kl, clip_fraction),
-                    ).detach()
-                batches += 1
-
-        names = ("policy_loss", "value_loss", "entropy", "kl", "clip_fraction")
-        averages: list[float] = (totals / max(batches, 1)).tolist()
-        metrics: dict[str, float] = dict(zip(names, averages, strict=True))
-        metrics["explained_variance"] = float(1 - residual / (spread + 1e-8))
+    def imitate(self, rollout: Rollout, slot_count: int) -> dict[str, float]:
+        """Fit the actor to the recorded actions and the critic to the results."""
+        batch = self._prepare(rollout, slot_count)
+        history: list[Tensor] = []
+        for index in self._minibatches(batch):
+            log_probs, chosen, value_loss = self._forward(batch, index)
+            imitation_loss = -chosen.mean()
+            self._step(imitation_loss, self.actor, self.actor_optimizer)
+            self._step(value_loss, self.critic, self.critic_optimizer)
+            matches = log_probs.argmax(dim=-1) == batch.actions[index]
+            history.append(
+                torch.stack(
+                    (imitation_loss, value_loss, matches.float().mean())
+                ).detach(),
+            )
+        metrics = _averages(("imitation_loss", "value_loss", "accuracy"), history)
+        metrics["explained_variance"] = batch.explained_variance
         return metrics
+
+    def update(self, rollout: Rollout, slot_count: int) -> dict[str, float]:
+        """Improve the policy by PPO and return averaged metrics."""
+        config = self.config
+        batch = self._prepare(rollout, slot_count)
+        history: list[Tensor] = []
+        for index in self._minibatches(batch):
+            log_probs, chosen, value_loss = self._forward(batch, index)
+            log_ratio = chosen - batch.log_probs[index]
+            ratio = log_ratio.exp()
+            advantage = batch.advantages[index]
+            advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
+            clipped = ratio.clamp(1 - config.clip, 1 + config.clip)
+            policy_loss = -torch.min(ratio * advantage, clipped * advantage).mean()
+            # Illegal actions have probability zero and contribute nothing.
+            entropy = -(log_probs.exp() * log_probs).sum(dim=-1).mean()
+
+            self._step(
+                policy_loss - config.entropy * entropy,
+                self.actor,
+                self.actor_optimizer,
+            )
+            self._step(value_loss, self.critic, self.critic_optimizer)
+
+            kl = (ratio - 1 - log_ratio).mean()
+            clip_fraction = ((ratio - 1).abs() > config.clip).float().mean()
+            history.append(
+                torch.stack(
+                    (policy_loss, value_loss, entropy, kl, clip_fraction),
+                ).detach(),
+            )
+        metrics = _averages(
+            ("policy_loss", "value_loss", "entropy", "kl", "clip_fraction"),
+            history,
+        )
+        metrics["actor_rate"] = self._adapt_actor_rate(metrics["kl"])
+        metrics["explained_variance"] = batch.explained_variance
+        return metrics
+
+
+def _averages(names: tuple[str, ...], history: list[Tensor]) -> dict[str, float]:
+    """Average each metric over the minibatches."""
+    if not history:
+        return dict.fromkeys(names, 0.0)
+    averages: list[float] = torch.stack(history).mean(dim=0).tolist()
+    return dict(zip(names, averages, strict=True))
