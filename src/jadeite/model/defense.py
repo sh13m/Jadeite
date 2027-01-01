@@ -156,19 +156,6 @@ def _open_threat_value(melds: list[Meld], dora_kinds: set[int]) -> int:
     return value
 
 
-def _dora_kinds(obs: Observation) -> set[int]:
-    kinds: set[int] = set()
-    for indicator in obs.dora_indicators:
-        kind = tile_kind(indicator)
-        if kind < 27:
-            kinds.add(kind - (kind % 9) + (kind % 9 + 1) % 9)
-        elif kind < 31:
-            kinds.add(27 + (kind - 27 + 1) % 4)
-        else:
-            kinds.add(31 + (kind - 31 + 1) % 3)
-    return kinds
-
-
 def _tenpai_chance(
     player_id: int,
     state: dict[str, Any],
@@ -209,50 +196,99 @@ def threatening_players(
 
 
 def _threat_value(
-    obs: Observation,
     state: dict[str, Any],
     threat_id: int,
+    ctx: HandContext,
 ) -> int:
-    dora_kinds = _dora_kinds(obs)
     oya = int(state["oya"])
     if state["riichi_declared"][threat_id]:
         value = 3900 if threat_id == oya else 2600
-        if dora_kinds:
+        if ctx.dora_kinds:
             value += 1000
         return value
-    return _open_threat_value(state["melds"][threat_id], dora_kinds)
+    return _open_threat_value(state["melds"][threat_id], set(ctx.dora_kinds))
 
 
-def _our_best_shape(
+def _best_discard_shanten(
     obs: Observation,
     discards: list[Action],
-    state: dict[str, Any],
-    ctx: HandContext,
-) -> tuple[int, int]:
-    melds = player_melds(obs, state)
-    visible = visible_kind_counts(obs, state)
-    best_shanten = 8
-    best_value = 0
+    decision: _DecisionState | None,
+    shanten_cache: dict[tuple[int, bool], int] | None,
+) -> tuple[int, list[int]]:
+    if decision is None:
+        hand = list(obs.hand)
+        melds = player_melds(obs)
+        meld_tiles = None
+    else:
+        hand = decision.hand
+        melds = decision.melds
+        meld_tiles = decision.meld_tiles
+
     tiles = [action.tile for action in discards if action.tile is not None]
     if not tiles:
-        closed = list(obs.hand)
-        shanten = calc_shanten(closed, melds)
-        points, _, _ = shape_han_fu_points(closed, melds, visible, ctx)
-        return shanten, points
+        return calc_shanten(hand, melds, meld_tiles), []
+
+    best_shanten = 8
+    best_tiles: list[int] = []
     seen: set[tuple[int, bool]] = set()
     for tile_id in tiles:
         key = (tile_kind(tile_id), tile_id in {16, 52, 88})
         if key in seen:
             continue
         seen.add(key)
-        closed = list(obs.hand)
-        closed.remove(tile_id)
-        shanten = calc_shanten(closed, melds)
-        points, _, _ = shape_han_fu_points(closed, melds, visible, ctx)
-        if shanten < best_shanten or (shanten == best_shanten and points > best_value):
+        if shanten_cache is not None and key in shanten_cache:
+            shanten = shanten_cache[key]
+        else:
+            closed = list(hand)
+            closed.remove(tile_id)
+            shanten = calc_shanten(closed, melds, meld_tiles)
+        if shanten < best_shanten:
             best_shanten = shanten
+            best_tiles = [tile_id]
+        elif shanten == best_shanten:
+            best_tiles.append(tile_id)
+    return best_shanten, best_tiles
+
+
+def _best_shape_value(
+    obs: Observation,
+    best_tiles: list[int],
+    ctx: HandContext,
+    decision: _DecisionState | None,
+    shanten: int,
+) -> int:
+    hand = list(obs.hand) if decision is None else decision.hand
+    if decision is None:
+        melds = player_melds(obs)
+        visible = visible_kind_counts(obs)
+    else:
+        melds = decision.melds
+        visible = decision.visible
+
+    if not best_tiles:
+        points, _, _ = shape_han_fu_points(
+            hand,
+            melds,
+            visible,
+            ctx,
+            shanten=shanten,
+        )
+        return points
+
+    best_value = 0
+    for tile_id in best_tiles:
+        closed = list(hand)
+        closed.remove(tile_id)
+        points, _, _ = shape_han_fu_points(
+            closed,
+            melds,
+            visible,
+            ctx,
+            shanten=shanten,
+        )
+        if points > best_value:
             best_value = points
-    return best_shanten, best_value
+    return best_value
 
 
 def should_fold(
@@ -261,6 +297,8 @@ def should_fold(
     *,
     state: dict[str, Any] | None = None,
     ctx: HandContext | None = None,
+    decision: _DecisionState | None = None,
+    shanten_cache: dict[tuple[int, bool], int] | None = None,
 ) -> bool:
     """Return whether the current hand should switch to defense."""
     state = obs.to_dict() if state is None else state
@@ -273,24 +311,42 @@ def should_fold(
     if _really_behind(scores, obs.player_id):
         return False
 
-    our_shanten, our_value = _our_best_shape(obs, discards, state, ctx)
-    threat_value = max(_threat_value(obs, state, threat_id) for threat_id in threats)
+    our_shanten, best_tiles = _best_discard_shanten(
+        obs,
+        discards,
+        decision,
+        shanten_cache,
+    )
     far_ahead = _far_ahead(scores, obs.player_id)
-    cheap_vs_expensive = our_value < CHEAP_HAND and threat_value >= EXPENSIVE_HAND
-
-    if far_ahead:
-        if our_shanten >= 1:
-            return True
-        return our_value < EXPENSIVE_HAND and threat_value >= EXPENSIVE_HAND
-
+    if far_ahead and our_shanten >= 1:
+        return True
     if _placement_push(scores, obs.player_id):
         return our_shanten >= 3
+    if not far_ahead and our_shanten >= 2:
+        return True
 
-    if our_shanten >= 2:
-        return True
-    if our_shanten == 1 and cheap_vs_expensive:
-        return True
-    return our_shanten <= 0 and our_value < 1000 and threat_value >= 8000
+    our_value = _best_shape_value(obs, best_tiles, ctx, decision, our_shanten)
+    threat_value = max(_threat_value(state, threat_id, ctx) for threat_id in threats)
+    if far_ahead:
+        return our_value < EXPENSIVE_HAND and threat_value >= EXPENSIVE_HAND
+    if our_shanten == 1:
+        return our_value < CHEAP_HAND and threat_value >= EXPENSIVE_HAND
+    return our_value < 1000 and threat_value >= 8000
+
+
+def _safety_tables(
+    obs: Observation,
+    state: dict[str, Any],
+    threats: list[int],
+) -> dict[int, tuple[set[int], set[int]]]:
+    tables: dict[int, tuple[set[int], set[int]]] = {}
+    for threat_id in threats:
+        river = _river_kinds(state, threat_id)
+        genbutsu = set(river)
+        if state["riichi_declared"][threat_id]:
+            genbutsu |= _post_riichi_genbutsu(obs, threat_id)
+        tables[threat_id] = (genbutsu, _suji_kinds(river))
+    return tables
 
 
 def tile_danger(
@@ -300,24 +356,25 @@ def tile_danger(
     state: dict[str, Any] | None = None,
     threats: list[int] | None = None,
     visible: list[int] | None = None,
+    tables: dict[int, tuple[set[int], set[int]]] | None = None,
 ) -> int:
     """Return danger of discarding a tile. Lower is safer."""
     state = obs.to_dict() if state is None else state
     threats = threatening_players(obs, state) if threats is None else threats
     if not threats:
         return 0
-    visible = visible_kind_counts(obs, state) if visible is None else visible
+    if visible is None:
+        visible = visible_kind_counts(obs, state)
+    tables = _safety_tables(obs, state, threats) if tables is None else tables
     kind = tile_kind(tile_id)
     worst = 0
     for threat_id in threats:
-        genbutsu = _river_kinds(state, threat_id)
-        if state["riichi_declared"][threat_id]:
-            genbutsu |= _post_riichi_genbutsu(obs, threat_id)
+        genbutsu, suji = tables[threat_id]
         if kind in genbutsu:
             danger = 0
         elif kind >= 27 and visible[kind] >= 3:
             danger = 1
-        elif kind in _suji_kinds(_river_kinds(state, threat_id)):
+        elif kind in suji:
             danger = 1
         elif kind < 27 and kind % 9 in (0, 8):
             danger = 2
@@ -341,18 +398,45 @@ def safest_discard(
     """Choose the safest legal discard, then the best efficiency."""
     state = obs.to_dict() if state is None else state
     threats = threatening_players(obs, state)
-    visible = visible_kind_counts(obs, state)
+    visible = visible_kind_counts(obs, state) if decision is None else decision.visible
+    tables = _safety_tables(obs, state, threats)
 
-    def key(action: Action) -> tuple[int, tuple[int, ...]]:
+    safest: list[Action] = []
+    best_danger = 9
+    for action in discards:
         if action.tile is None:
-            return (9, (1, 8, 1, 0, 0, 0, 0, 0, 0, 2, 1))
+            continue
         danger = tile_danger(
             obs,
             action.tile,
             state=state,
             threats=threats,
             visible=visible,
+            tables=tables,
         )
-        return (danger, discard_score(obs, action.tile, decision))
+        if danger < best_danger:
+            best_danger = danger
+            safest = [action]
+        elif danger == best_danger:
+            safest.append(action)
 
-    return min(discards, key=key)
+    if not safest:
+        return discards[0]
+    if len(safest) == 1:
+        return safest[0]
+
+    best_action = safest[0]
+    best_score: tuple[int, ...] | None = None
+    scored: dict[tuple[int, bool], tuple[int, ...]] = {}
+    for action in safest:
+        if action.tile is None:
+            continue
+        key = (tile_kind(action.tile), action.tile in {16, 52, 88})
+        score = scored.get(key)
+        if score is None:
+            score = discard_score(obs, action.tile, decision)
+            scored[key] = score
+        if best_score is None or score < best_score:
+            best_score = score
+            best_action = action
+    return best_action

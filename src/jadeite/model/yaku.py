@@ -12,6 +12,7 @@ from riichienv import (
     MeldType,
     Observation,
     WinResult,
+    calculate_shanten,
 )
 
 RED_FIVE_IDS = frozenset({16, 52, 88})
@@ -25,6 +26,7 @@ class HandContext:
     round_wind: int
     dora_indicators: list[int]
     riichi: bool
+    dora_kinds: tuple[int, ...] = ()
     kuitan: bool = True
     is_oya: bool = False
 
@@ -50,13 +52,34 @@ def context_from_obs(
     oya = int(state["oya"])
     declared = list(state["riichi_declared"])
     riichi_legal = any(action.action_type == ActionType.RIICHI for action in actions)
+    indicators = list(obs.dora_indicators)
     return HandContext(
         player_wind=(obs.player_id - oya) % 4,
         round_wind=int(state["round_wind"]),
-        dora_indicators=list(obs.dora_indicators),
+        dora_indicators=indicators,
         riichi=bool(declared[obs.player_id]) or riichi_legal,
+        dora_kinds=tuple(_dora_kind(indicator) for indicator in indicators),
         is_oya=obs.player_id == oya,
     )
+
+
+def _dora_kind(indicator_id: int) -> int:
+    kind = indicator_id // 4
+    if kind < 27:
+        return kind - (kind % 9) + (kind % 9 + 1) % 9
+    if kind < 31:
+        return 27 + (kind - 27 + 1) % 4
+    return 31 + (kind - 31 + 1) % 3
+
+
+def _closed_shanten(closed: list[int], melds: list[Meld]) -> int:
+    tiles = list(closed)
+    for meld in melds:
+        meld_tiles = list(meld.tiles)
+        tiles.extend(meld_tiles[:3] if len(meld_tiles) == 4 else meld_tiles)
+    if not tiles:
+        return 8
+    return calculate_shanten(tiles)
 
 
 def _is_simple_kind(kind: int) -> bool:
@@ -101,6 +124,19 @@ def _unused_win_tiles(kind: int, used: set[int]) -> list[int]:
         tile_id for tile_id in range(kind * 4, kind * 4 + 4) if tile_id not in used
     ]
     return tiles or [kind * 4]
+
+
+def _representative_win_tiles(kind: int, used: set[int]) -> list[int]:
+    """Return one normal copy and one red copy when both can still win."""
+    chosen: list[int] = []
+    seen_red: set[bool] = set()
+    for tile_id in _unused_win_tiles(kind, used):
+        is_red = tile_id in RED_FIVE_IDS
+        if is_red in seen_red:
+            continue
+        seen_red.add(is_red)
+        chosen.append(tile_id)
+    return chosen
 
 
 def _evaluate_win(
@@ -267,7 +303,7 @@ def _tenpai_han_fu_points(
     best_fu = 0
     for wait in evaluator.get_waits():
         value = WinValue(0, 0, 0)
-        for win_tile in _unused_win_tiles(wait, used):
+        for win_tile in _representative_win_tiles(wait, used):
             candidate = win_value(closed, melds, win_tile, ctx)
             if (candidate.points, candidate.han, candidate.fu) > (
                 value.points,
@@ -303,19 +339,10 @@ def _meld_fu(meld: Meld) -> int:
 
 
 def _held_dora_han(closed: list[int], melds: list[Meld], ctx: HandContext) -> int:
-    dora_kinds = []
-    for indicator in ctx.dora_indicators:
-        kind = indicator // 4
-        if kind < 27:
-            dora_kinds.append(kind - (kind % 9) + (kind % 9 + 1) % 9)
-        elif kind < 31:
-            dora_kinds.append(27 + (kind - 27 + 1) % 4)
-        else:
-            dora_kinds.append(31 + (kind - 31 + 1) % 3)
     tiles = _all_tiles(closed, melds)
     han = 0
     for tile_id in tiles:
-        han += sum(1 for dora_kind in dora_kinds if dora_kind == tile_id // 4)
+        han += sum(1 for dora_kind in ctx.dora_kinds if dora_kind == tile_id // 4)
         if tile_id in RED_FIVE_IDS:
             han += 1
     return han
@@ -429,11 +456,16 @@ def shape_han_fu_points(
     melds: list[Meld],
     visible: list[int],
     ctx: HandContext,
+    shanten: int | None = None,
 ) -> tuple[int, int, int]:
     """Return expected points, best han, and best fu for a shape."""
     evaluator = HandEvaluator(list(closed), list(melds))
     if evaluator.is_tenpai():
         return _tenpai_han_fu_points(closed, melds, visible, ctx)
+    if shanten is None:
+        shanten = _closed_shanten(closed, melds)
+    if shanten != 1:
+        return _estimated_han_fu_points(closed, melds, ctx)
     lookahead = _lookahead_han_fu_points(closed, melds, visible, ctx)
     if lookahead is not None:
         return lookahead

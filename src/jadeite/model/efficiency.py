@@ -65,20 +65,11 @@ def _is_yakuhai_kind(kind: int, ctx: HandContext) -> bool:
     return kind in {27 + ctx.player_wind, 27 + ctx.round_wind}
 
 
-def _dora_kind(indicator_id: int) -> int:
-    kind = tile_kind(indicator_id)
-    if kind < 27:
-        return kind - (kind % 9) + (kind % 9 + 1) % 9
-    if kind < 31:
-        return 27 + (kind - 27 + 1) % 4
-    return 31 + (kind - 31 + 1) % 3
-
-
 def _is_dora_kind(kind: int, ctx: HandContext) -> bool:
-    return any(_dora_kind(indicator) == kind for indicator in ctx.dora_indicators)
+    return kind in ctx.dora_kinds
 
 
-def _tile_dora_value(tile_id: int, dora_kinds: list[int]) -> int:
+def _tile_dora_value(tile_id: int, dora_kinds: tuple[int, ...]) -> int:
     value = sum(1 for dora_kind in dora_kinds if dora_kind == tile_kind(tile_id))
     if tile_id in RED_FIVE_IDS:
         value += 1
@@ -87,7 +78,7 @@ def _tile_dora_value(tile_id: int, dora_kinds: list[int]) -> int:
 
 def _held_dora(closed: list[int], melds: list[Meld], ctx: HandContext) -> int:
     """Count dora and aka-dora in the concealed tiles and melds."""
-    dora_kinds = [_dora_kind(indicator) for indicator in ctx.dora_indicators]
+    dora_kinds = ctx.dora_kinds
     tiles = list(closed)
     for meld in melds:
         tiles.extend(meld.tiles)
@@ -360,7 +351,13 @@ def shape_score(
         ctx,
         early_game=early_game,
     )
-    expected_points, han, fu = shape_han_fu_points(closed, melds, visible, ctx)
+    expected_points, han, fu = shape_han_fu_points(
+        closed,
+        melds,
+        visible,
+        ctx,
+        shanten=shanten,
+    )
     return (
         no_yaku_tenpai,
         shanten,
@@ -514,6 +511,7 @@ def _best_discard_from_tiles(
     *,
     early_game: bool,
     skip_kind: int | None = None,
+    shanten_cache: dict[tuple[int, bool], int] | None = None,
 ) -> tuple[Score, dict[tuple[int, bool], Score]]:
     candidates = _unique_discard_tiles(
         discard_tiles,
@@ -525,9 +523,13 @@ def _best_discard_from_tiles(
     evaluated: list[tuple[int, list[int], int]] = []
     for tile_id in candidates:
         closed = _closed_without(hand, tile_id)
-        evaluated.append(
-            (tile_id, closed, calc_shanten(closed, melds, meld_tiles)),
+        cached = (
+            None
+            if shanten_cache is None
+            else shanten_cache.get(_discard_cache_key(tile_id))
         )
+        shanten = calc_shanten(closed, melds, meld_tiles) if cached is None else cached
+        evaluated.append((tile_id, closed, shanten))
 
     def full_scores(
         rows: list[tuple[int, list[int], int]],
@@ -614,6 +616,7 @@ def best_discard(
 def _best_discard_choice(
     discards: list[Action],
     decision: _DecisionState,
+    shanten_cache: dict[tuple[int, bool], int] | None = None,
 ) -> tuple[Score, Action]:
     discard_tiles = [action.tile for action in discards if action.tile is not None]
     _, tile_scores = _best_discard_from_tiles(
@@ -624,8 +627,26 @@ def _best_discard_choice(
         decision.visible,
         decision.ctx,
         early_game=decision.early_game,
+        shanten_cache=shanten_cache,
     )
     return _first_best_discard(discards, tile_scores)
+
+
+def discard_shanten_cache(
+    decision: _DecisionState,
+    discards: list[Action],
+) -> dict[tuple[int, bool], int]:
+    """Return shanten after each unique legal discard."""
+    cache: dict[tuple[int, bool], int] = {}
+    tiles = [action.tile for action in discards if action.tile is not None]
+    for tile_id in _unique_discard_tiles(tiles):
+        closed = _closed_without(decision.hand, tile_id)
+        cache[_discard_cache_key(tile_id)] = calc_shanten(
+            closed,
+            decision.melds,
+            decision.meld_tiles,
+        )
+    return cache
 
 
 def _best_discard_score_after_call(
@@ -714,6 +735,7 @@ def call_score(
             round_wind=ctx.round_wind,
             dora_indicators=ctx.dora_indicators,
             riichi=False,
+            dora_kinds=ctx.dora_kinds,
             kuitan=ctx.kuitan,
             is_oya=ctx.is_oya,
         )
@@ -746,6 +768,7 @@ def _open_call_context(decision: _DecisionState) -> HandContext:
         round_wind=ctx.round_wind,
         dora_indicators=ctx.dora_indicators,
         riichi=False,
+        dora_kinds=ctx.dora_kinds,
         kuitan=ctx.kuitan,
         is_oya=ctx.is_oya,
     )
@@ -812,11 +835,14 @@ def choose_action(obs: Observation) -> Action:
     decision = _decision_state(obs, actions)
     from jadeite.model.defense import safest_discard, should_fold
 
+    shanten_cache = discard_shanten_cache(decision, discards) if discards else {}
     if should_fold(
         obs,
         discards,
         state=decision.state,
         ctx=decision.ctx,
+        decision=decision,
+        shanten_cache=shanten_cache,
     ):
         if discards:
             return safest_discard(
@@ -834,7 +860,7 @@ def choose_action(obs: Observation) -> Action:
 
     candidates: list[tuple[Score, Action]] = []
     if discards:
-        score, discard = _best_discard_choice(discards, decision)
+        score, discard = _best_discard_choice(discards, decision, shanten_cache)
         if discard.tile is not None:
             candidates.append((score, discard))
     if pass_action is not None:
