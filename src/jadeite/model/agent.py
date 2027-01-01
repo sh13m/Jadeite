@@ -26,16 +26,15 @@ class JadeiteAgent:
         """Act based on the Observation."""
         actions = obs.legal_actions()
 
-        # Win if possible
         for a in actions:
-            if a.action_type == ActionType.Tsumo or a.action_type == ActionType.Ron:
+            if a.action_type == ActionType.TSUMO or a.action_type == ActionType.RON:
                 return a
-        # Declare riichi if possible
-        for a in actions:
-            if a.action_type == ActionType.Riichi:
+            if a.action_type == ActionType.RIICHI:
+                return a
+            if a.action_type == ActionType.ANKAN:
                 return a
 
-        discards = [a for a in actions if a.action_type == ActionType.Discard]
+        discards = [a for a in actions if a.action_type == ActionType.DISCARD]
         if discards:
             return min(discards, key=lambda a: shanten_after_discard(obs, a))
 
@@ -44,7 +43,7 @@ class JadeiteAgent:
 
 
 def shanten_after_discard(obs: Observation, action: Action) -> int:
-    assert action.action_type == ActionType.Discard
+    assert action.action_type == ActionType.DISCARD
     assert action.tile is not None
 
     hand: list[int] = obs.hand
