@@ -2,6 +2,11 @@
 
 A riichi mahjong bot.
 
+## Prerequisites
+
+- Python 3.12 or later
+- [uv](https://docs.astral.sh/uv/getting-started/installation/)
+
 ## Setup
 
 ```bash
@@ -11,6 +16,12 @@ cp .env.example .env
 ```
 
 Put your RiichiLab bot token in `.env` as `RIICHI_BOT_TOKEN`. Create the bot at [riichi.dev](https://riichi.dev) with a GitHub account. Register a 4-player bot; the current policy uses `Observation`.
+
+## Development
+
+```bash
+uv run pre-commit run --all-files
+```
 
 ## RiichiLab
 
@@ -27,7 +38,7 @@ uv run jadeite-client --mode ranked
 uv run jadeite-client --mode ranked --loop 10
 ```
 
-Validation uses `wss://game.riichi.dev/ws/validate`. Ranked play uses `wss://game.riichi.dev/ws/ranked`. The client reads `RIICHI_BOT_TOKEN` from the environment or `.env`.
+The client reads `RIICHI_BOT_TOKEN` from the environment or `.env`. See RiichiLab's [validation](https://riichi.dev/docs/validation) and [ranked](https://riichi.dev/docs/ranked) docs.
 
 ## License
 
