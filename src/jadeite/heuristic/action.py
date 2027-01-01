@@ -13,10 +13,11 @@ from jadeite.heuristic.efficiency import (
     efficiency_key,
     shape_score,
 )
+from jadeite.heuristic.riichi import dama_decision, should_dama
 
 
 def choose_action(obs: Observation) -> Action:
-    """Pick a legal action by win, fold, riichi, then tile efficiency."""
+    """Pick a legal action by win, fold, riichi or dama, then tile efficiency."""
     actions = obs.legal_actions()
     for action in actions:
         if action.action_type in (ActionType.TSUMO, ActionType.RON):
@@ -62,9 +63,15 @@ def choose_action(obs: Observation) -> Action:
         if pass_action is not None:
             return pass_action
 
-    for action in actions:
-        if action.action_type == ActionType.RIICHI:
-            return action
+    riichi_action = next(
+        (action for action in actions if action.action_type == ActionType.RIICHI),
+        None,
+    )
+    if riichi_action is not None:
+        if should_dama(obs, discards, decision):
+            decision = dama_decision(decision)
+        else:
+            return riichi_action
 
     candidates: list[tuple[Score, Action]] = []
     if discards:
