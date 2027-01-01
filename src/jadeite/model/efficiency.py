@@ -1,0 +1,278 @@
+"""Shanten and tile-efficiency helpers."""
+
+from riichienv import Action, ActionType, Meld, MeldType, Observation, calculate_shanten
+
+N_TILE_TYPES = 34
+RED_FIVE_IDS = frozenset({16, 52, 88})
+KAN_MELD_TYPES = (MeldType.Ankan, MeldType.Daiminkan, MeldType.Kakan)
+
+# Lower is better: shanten, then negative ukeire, then red-five discard penalty.
+Score = tuple[int, int, int]
+
+
+def tile_kind(tile_id: int) -> int:
+    """Return the 34-format kind for a 136-format tile id."""
+    return tile_id // 4
+
+
+def _meld_tiles_for_shanten(meld: Meld) -> list[int]:
+    tiles = list(meld.tiles)
+    if meld.meld_type in KAN_MELD_TYPES or len(tiles) == 4:
+        return tiles[:3]
+    return tiles
+
+
+def calc_shanten(closed: list[int], melds: list[Meld]) -> int:
+    """Return shanten for a concealed hand plus completed melds."""
+    tiles = list(closed)
+    for meld in melds:
+        tiles.extend(_meld_tiles_for_shanten(meld))
+    if not tiles:
+        return 8
+    return calculate_shanten(tiles)
+
+
+def player_melds(obs: Observation) -> list[Meld]:
+    """Return the observing player's melds."""
+    melds = obs.to_dict()["melds"]
+    return list(melds[obs.player_id])
+
+
+def visible_kind_counts(obs: Observation) -> list[int]:
+    """Count visible copies of each tile kind from this player's view."""
+    counts = [0] * N_TILE_TYPES
+    state = obs.to_dict()
+
+    def add(tile_id: int | None) -> None:
+        if tile_id is None or tile_id < 0:
+            return
+        counts[tile_kind(tile_id)] += 1
+
+    for tile_id in obs.hand:
+        add(tile_id)
+    for river in state["discards"]:
+        for tile_id in river:
+            add(int(tile_id))
+    for melds in state["melds"]:
+        for meld in melds:
+            for tile_id in meld.tiles:
+                add(tile_id)
+    for tile_id in obs.dora_indicators:
+        add(tile_id)
+    return counts
+
+
+def _used_tile_ids(closed: list[int], melds: list[Meld]) -> list[int]:
+    used = list(closed)
+    for meld in melds:
+        used.extend(meld.tiles)
+    return used
+
+
+def _unused_tile_id(kind: int, used: list[int]) -> int | None:
+    used_ids = set(used)
+    for tile_id in range(kind * 4, kind * 4 + 4):
+        if tile_id not in used_ids:
+            return tile_id
+    return None
+
+
+def ukeire(closed: list[int], melds: list[Meld], visible: list[int]) -> int:
+    """Count unseen tiles that lower shanten."""
+    base = calc_shanten(closed, melds)
+    used = _used_tile_ids(closed, melds)
+    outs = 0
+    for kind in range(N_TILE_TYPES):
+        remaining = 4 - visible[kind]
+        if remaining <= 0:
+            continue
+        draw_id = _unused_tile_id(kind, used)
+        if draw_id is None:
+            continue
+        if calc_shanten([*closed, draw_id], melds) < base:
+            outs += remaining
+    return outs
+
+
+def shape_score(
+    closed: list[int],
+    melds: list[Meld],
+    visible: list[int],
+    *,
+    discard_tile: int | None = None,
+) -> Score:
+    """Score a 13-tile-equivalent shape. Lower is better."""
+    red_penalty = 1 if discard_tile in RED_FIVE_IDS else 0
+    return (
+        calc_shanten(closed, melds),
+        -ukeire(closed, melds, visible),
+        red_penalty,
+    )
+
+
+def _without_tiles(hand: list[int], tiles: list[int]) -> list[int]:
+    remaining = list(hand)
+    for tile_id in tiles:
+        remaining.remove(tile_id)
+    return remaining
+
+
+def discard_score(obs: Observation, discard_tile: int) -> Score:
+    """Score the hand left after discarding one tile."""
+    closed = list(obs.hand)
+    closed.remove(discard_tile)
+    return shape_score(
+        closed,
+        player_melds(obs),
+        visible_kind_counts(obs),
+        discard_tile=discard_tile,
+    )
+
+
+def best_discard(obs: Observation, discards: list[Action]) -> Action:
+    """Choose the legal discard with the best shanten, then ukeire."""
+
+    def key(action: Action) -> Score:
+        if action.tile is None:
+            return (8, 0, 1)
+        return discard_score(obs, action.tile)
+
+    return min(discards, key=key)
+
+
+def _best_discard_score_after_call(
+    closed: list[int],
+    melds: list[Meld],
+    visible: list[int],
+    claimed_tile: int | None,
+) -> Score:
+    best: Score | None = None
+    claimed_kind = tile_kind(claimed_tile) if claimed_tile is not None else None
+    seen_kinds: set[int] = set()
+    for tile_id in closed:
+        kind = tile_kind(tile_id)
+        if kind in seen_kinds:
+            continue
+        seen_kinds.add(kind)
+        if claimed_kind is not None and kind == claimed_kind:
+            continue
+        remaining = list(closed)
+        remaining.remove(tile_id)
+        score = shape_score(remaining, melds, visible, discard_tile=tile_id)
+        if best is None or score < best:
+            best = score
+    return best if best is not None else (8, 0, 1)
+
+
+def _call_melds(obs: Observation, action: Action) -> tuple[list[int], list[Meld]]:
+    hand = list(obs.hand)
+    melds = player_melds(obs)
+
+    if action.action_type == ActionType.KAKAN:
+        if action.tile is None:
+            return hand, melds
+        closed = _without_tiles(hand, [action.tile])
+        upgraded: list[Meld] = []
+        replaced = False
+        for meld in melds:
+            same_kind = bool(meld.tiles) and tile_kind(meld.tiles[0]) == tile_kind(
+                action.tile,
+            )
+            if not replaced and meld.meld_type == MeldType.Pon and same_kind:
+                upgraded.append(
+                    Meld(
+                        MeldType.Kakan,
+                        [*meld.tiles, action.tile],
+                        True,
+                        meld.from_who,
+                    ),
+                )
+                replaced = True
+            else:
+                upgraded.append(meld)
+        return closed, upgraded
+
+    if action.action_type == ActionType.ANKAN:
+        closed = _without_tiles(hand, list(action.consume_tiles))
+        new_meld = Meld(MeldType.Ankan, list(action.consume_tiles), False)
+        return closed, [*melds, new_meld]
+
+    claimed = [] if action.tile is None else [action.tile]
+    closed = _without_tiles(hand, list(action.consume_tiles))
+    meld_type = {
+        ActionType.CHI: MeldType.Chi,
+        ActionType.PON: MeldType.Pon,
+        ActionType.DAIMINKAN: MeldType.Daiminkan,
+    }[action.action_type]
+    new_meld = Meld(meld_type, [*action.consume_tiles, *claimed], True)
+    return closed, [*melds, new_meld]
+
+
+def call_score(obs: Observation, action: Action) -> Score:
+    """Score the shape after a call and the best follow-up discard."""
+    closed, melds = _call_melds(obs, action)
+    visible = visible_kind_counts(obs)
+    if action.action_type in (
+        ActionType.ANKAN,
+        ActionType.DAIMINKAN,
+        ActionType.KAKAN,
+    ):
+        return shape_score(closed, melds, visible)
+    return _best_discard_score_after_call(closed, melds, visible, action.tile)
+
+
+def choose_action(obs: Observation) -> Action:
+    """Pick a legal action by win, riichi, then tile efficiency."""
+    actions = obs.legal_actions()
+    for action in actions:
+        if action.action_type in (ActionType.TSUMO, ActionType.RON):
+            return action
+    for action in actions:
+        if action.action_type == ActionType.RIICHI:
+            return action
+
+    discards = [
+        action for action in actions if action.action_type == ActionType.DISCARD
+    ]
+    calls = [
+        action
+        for action in actions
+        if action.action_type
+        in (
+            ActionType.CHI,
+            ActionType.PON,
+            ActionType.DAIMINKAN,
+            ActionType.ANKAN,
+            ActionType.KAKAN,
+        )
+    ]
+    pass_action = next(
+        (action for action in actions if action.action_type == ActionType.PASS),
+        None,
+    )
+
+    candidates: list[tuple[Score, Action]] = []
+    if discards:
+        discard = best_discard(obs, discards)
+        if discard.tile is not None:
+            candidates.append((discard_score(obs, discard.tile), discard))
+    if pass_action is not None:
+        candidates.append(
+            (
+                shape_score(
+                    list(obs.hand),
+                    player_melds(obs),
+                    visible_kind_counts(obs),
+                ),
+                pass_action,
+            ),
+        )
+    for call in calls:
+        candidates.append((call_score(obs, call), call))
+
+    if candidates:
+        candidates.sort(key=lambda item: item[0])
+        return candidates[0][1]
+    if pass_action is not None:
+        return pass_action
+    return Action(ActionType.PASS)
