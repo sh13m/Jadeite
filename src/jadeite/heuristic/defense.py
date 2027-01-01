@@ -14,13 +14,13 @@ from jadeite.heuristic.efficiency import (
 from jadeite.heuristic.tiles import calc_shanten, discard_cache_key, tile_kind
 from jadeite.heuristic.yaku import HandContext, context_from_obs, shape_han_fu_points
 
-COMEBACK_GAP = 8000
+COMEBACK_GAP = 7000
 CRUSHING_GAP = 12000
-LEAD_GAP = 10000
-PLACE_SWING = 8000
+LEAD_GAP = 8000
+PLACE_SWING = 6000
 CHEAP_HAND = 2000
 EXPENSIVE_HAND = 3900
-TENPAI_THREAT = 0.54
+TENPAI_THREAT = 0.6
 
 _MJAI_HONORS = {
     "E": 27,
