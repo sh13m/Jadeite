@@ -17,11 +17,11 @@ from jadeite.model.yaku import HandContext, context_from_obs, shape_han_fu_point
 
 COMEBACK_GAP = 8000
 CRUSHING_GAP = 12000
-LEAD_GAP = 8000
-PLACE_SWING = 6000
+LEAD_GAP = 10000
+PLACE_SWING = 8000
 CHEAP_HAND = 2000
 EXPENSIVE_HAND = 3900
-TENPAI_THREAT = 0.55
+TENPAI_THREAT = 0.54
 
 _MJAI_HONORS = {
     "E": 27,
@@ -98,6 +98,28 @@ def _close_to_last(scores: list[int], player_id: int) -> bool:
 
 def _placement_push(scores: list[int], player_id: int) -> bool:
     return _close_to_first(scores, player_id) or _close_to_last(scores, player_id)
+
+
+def _in_lead(scores: list[int], player_id: int) -> bool:
+    our = scores[player_id]
+    return our == max(scores) and scores.count(our) == 1
+
+
+def _east_half(ctx: HandContext) -> bool:
+    return ctx.round_wind == 0
+
+
+def _after_east(ctx: HandContext) -> bool:
+    return ctx.round_wind >= 1
+
+
+def _tempo_push(scores: list[int], player_id: int, ctx: HandContext) -> bool:
+    """Push harder as dealer, in the east half, or when placement is close."""
+    return ctx.is_oya or _east_half(ctx) or _placement_push(scores, player_id)
+
+
+def _south_lead_safe(scores: list[int], player_id: int, ctx: HandContext) -> bool:
+    return _after_east(ctx) and _in_lead(scores, player_id)
 
 
 def _river_kinds(state: dict[str, Any], player_id: int) -> set[int]:
@@ -320,7 +342,11 @@ def should_fold(
     far_ahead = _far_ahead(scores, obs.player_id)
     if far_ahead and our_shanten >= 1:
         return True
-    if _placement_push(scores, obs.player_id):
+
+    south_lead = _south_lead_safe(scores, obs.player_id, ctx)
+    if south_lead and our_shanten >= 2:
+        return True
+    if _tempo_push(scores, obs.player_id, ctx) and not south_lead:
         return our_shanten >= 3
     if not far_ahead and our_shanten >= 2:
         return True
@@ -329,6 +355,10 @@ def should_fold(
     threat_value = max(_threat_value(state, threat_id, ctx) for threat_id in threats)
     if far_ahead:
         return our_value < EXPENSIVE_HAND and threat_value >= EXPENSIVE_HAND
+    if south_lead and our_shanten == 1:
+        return our_value < EXPENSIVE_HAND
+    if south_lead:
+        return our_value < CHEAP_HAND and threat_value >= EXPENSIVE_HAND
     if our_shanten == 1:
         return our_value < CHEAP_HAND and threat_value >= EXPENSIVE_HAND
     return our_value < 1000 and threat_value >= 8000
