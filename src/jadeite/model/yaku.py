@@ -11,6 +11,7 @@ from riichienv import (
     Meld,
     MeldType,
     Observation,
+    WinResult,
 )
 
 RED_FIVE_IDS = frozenset({16, 52, 88})
@@ -25,6 +26,16 @@ class HandContext:
     dora_indicators: list[int]
     riichi: bool
     kuitan: bool = True
+    is_oya: bool = False
+
+
+@dataclass(frozen=True)
+class WinValue:
+    """Han, fu, and points for one winning tile."""
+
+    points: int
+    han: int
+    fu: int
 
 
 def context_from_obs(
@@ -44,6 +55,7 @@ def context_from_obs(
         round_wind=int(state["round_wind"]),
         dora_indicators=list(obs.dora_indicators),
         riichi=bool(declared[obs.player_id]) or riichi_legal,
+        is_oya=obs.player_id == oya,
     )
 
 
@@ -84,6 +96,36 @@ def _unused_win_tile(kind: int, used: set[int]) -> int:
     return kind * 4
 
 
+def _unused_win_tiles(kind: int, used: set[int]) -> list[int]:
+    tiles = [
+        tile_id for tile_id in range(kind * 4, kind * 4 + 4) if tile_id not in used
+    ]
+    return tiles or [kind * 4]
+
+
+def _evaluate_win(
+    closed: list[int],
+    melds: list[Meld],
+    win_tile: int,
+    ctx: HandContext,
+    *,
+    tsumo: bool,
+) -> WinResult:
+    evaluator = HandEvaluator(list(closed), list(melds))
+    conditions = Conditions(
+        tsumo=tsumo,
+        riichi=ctx.riichi and _is_menzen(melds),
+        player_wind=ctx.player_wind,
+        round_wind=ctx.round_wind,
+    )
+    return evaluator.calc(
+        win_tile,
+        list(ctx.dora_indicators),
+        conditions,
+        [],
+    )
+
+
 def _can_win(
     closed: list[int],
     melds: list[Meld],
@@ -92,22 +134,73 @@ def _can_win(
     *,
     tsumo: bool,
 ) -> bool:
-    evaluator = HandEvaluator(list(closed), list(melds))
-    conditions = Conditions(
-        tsumo=tsumo,
-        riichi=ctx.riichi and _is_menzen(melds),
-        player_wind=ctx.player_wind,
-        round_wind=ctx.round_wind,
-    )
-    result = evaluator.calc(
-        win_tile,
-        list(ctx.dora_indicators),
-        conditions,
-        [],
-    )
+    result = _evaluate_win(closed, melds, win_tile, ctx, tsumo=tsumo)
     if result.is_win:
         return True
     return ctx.kuitan and is_tanyao(closed, melds, win_tile) and result.has_win_shape
+
+
+def _round_up_100(value: int) -> int:
+    return ((value + 99) // 100) * 100
+
+
+def _base_points(han: int, fu: int) -> int:
+    if han >= 13:
+        return 8000
+    if han >= 11:
+        return 6000
+    if han >= 8:
+        return 4000
+    if han >= 6:
+        return 3000
+    if han >= 5 or (han == 4 and fu >= 40) or (han == 3 and fu >= 70):
+        return 2000
+    return min(fu * (2 ** (2 + han)), 2000)
+
+
+def _kuitan_points(*, tsumo: bool, is_oya: bool) -> int:
+    base = _base_points(1, 30)
+    if tsumo:
+        if is_oya:
+            return 3 * _round_up_100(base * 2)
+        return _round_up_100(base * 2) + 2 * _round_up_100(base)
+    return _round_up_100(base * (6 if is_oya else 4))
+
+
+def _tsumo_total(result: WinResult, *, is_oya: bool) -> int:
+    if is_oya:
+        return 3 * result.tsumo_agari_ko
+    return result.tsumo_agari_oya + 2 * result.tsumo_agari_ko
+
+
+def _result_value(result: WinResult, *, tsumo: bool, is_oya: bool) -> WinValue:
+    points = _tsumo_total(result, is_oya=is_oya) if tsumo else result.ron_agari
+    return WinValue(points=points, han=result.han, fu=result.fu)
+
+
+def win_value(
+    closed: list[int],
+    melds: list[Meld],
+    win_tile: int,
+    ctx: HandContext,
+) -> WinValue:
+    """Return the better ron or tsumo value for a winning tile."""
+    best = WinValue(0, 0, 0)
+    for tsumo in (False, True):
+        result = _evaluate_win(closed, melds, win_tile, ctx, tsumo=tsumo)
+        if result.is_win:
+            value = _result_value(result, tsumo=tsumo, is_oya=ctx.is_oya)
+        elif ctx.kuitan and is_tanyao(closed, melds, win_tile) and result.has_win_shape:
+            value = WinValue(
+                points=_kuitan_points(tsumo=tsumo, is_oya=ctx.is_oya),
+                han=1,
+                fu=30,
+            )
+        else:
+            continue
+        if (value.points, value.han, value.fu) > (best.points, best.han, best.fu):
+            best = value
+    return best
 
 
 def _is_menzen(melds: list[Meld]) -> bool:
@@ -159,6 +252,192 @@ def shape_has_yaku_wait(
         return False
     waits = evaluator.get_waits()
     return any(wait_has_yaku(closed, melds, wait, ctx) for wait in waits)
+
+
+def _tenpai_han_fu_points(
+    closed: list[int],
+    melds: list[Meld],
+    visible: list[int],
+    ctx: HandContext,
+) -> tuple[int, int, int]:
+    evaluator = HandEvaluator(list(closed), list(melds))
+    used = set(_all_tiles(closed, melds))
+    expected_points = 0
+    best_han = 0
+    best_fu = 0
+    for wait in evaluator.get_waits():
+        value = WinValue(0, 0, 0)
+        for win_tile in _unused_win_tiles(wait, used):
+            candidate = win_value(closed, melds, win_tile, ctx)
+            if (candidate.points, candidate.han, candidate.fu) > (
+                value.points,
+                value.han,
+                value.fu,
+            ):
+                value = candidate
+        if value.points <= 0:
+            continue
+        remaining = max(0, 4 - visible[wait])
+        expected_points += remaining * value.points
+        best_han = max(best_han, value.han)
+        best_fu = max(best_fu, value.fu)
+    return (expected_points, best_han, best_fu)
+
+
+def _is_terminal_or_honor(kind: int) -> bool:
+    return kind >= 27 or kind % 9 in (0, 8)
+
+
+def _meld_fu(meld: Meld) -> int:
+    if meld.meld_type == MeldType.Chi or not meld.tiles:
+        return 0
+    terminal = _is_terminal_or_honor(meld.tiles[0] // 4)
+    kan = meld.meld_type in (MeldType.Ankan, MeldType.Daiminkan, MeldType.Kakan)
+    if meld.meld_type == MeldType.Ankan or (kan and not meld.opened):
+        return 32 if terminal else 16
+    if kan:
+        return 16 if terminal else 8
+    if meld.opened:
+        return 4 if terminal else 2
+    return 8 if terminal else 4
+
+
+def _held_dora_han(closed: list[int], melds: list[Meld], ctx: HandContext) -> int:
+    dora_kinds = []
+    for indicator in ctx.dora_indicators:
+        kind = indicator // 4
+        if kind < 27:
+            dora_kinds.append(kind - (kind % 9) + (kind % 9 + 1) % 9)
+        elif kind < 31:
+            dora_kinds.append(27 + (kind - 27 + 1) % 4)
+        else:
+            dora_kinds.append(31 + (kind - 31 + 1) % 3)
+    tiles = _all_tiles(closed, melds)
+    han = 0
+    for tile_id in tiles:
+        han += sum(1 for dora_kind in dora_kinds if dora_kind == tile_id // 4)
+        if tile_id in RED_FIVE_IDS:
+            han += 1
+    return han
+
+
+def _pair_fu(closed: list[int], ctx: HandContext) -> int:
+    counts = _kind_counts(closed)
+    fu = 0
+    for kind, count in enumerate(counts):
+        if count < 2:
+            continue
+        if kind >= 31 or kind in {27 + ctx.player_wind, 27 + ctx.round_wind}:
+            fu += 2
+            if kind == 27 + ctx.player_wind and kind == 27 + ctx.round_wind:
+                fu += 2
+    return fu
+
+
+def _estimated_han(closed: list[int], melds: list[Meld], ctx: HandContext) -> int:
+    tiles = _all_tiles(closed, melds)
+    han = _held_dora_han(closed, melds, ctx)
+    if _is_menzen(melds) and ctx.riichi:
+        han += 1
+    if ctx.kuitan and is_tanyao(closed, melds):
+        han += 1
+    suits = {(tile_id // 4) // 9 for tile_id in tiles if tile_id // 4 < 27}
+    honors = any(tile_id // 4 >= 27 for tile_id in tiles)
+    if len(suits) == 1:
+        menzen = _is_menzen(melds)
+        if honors:
+            han += 3 if menzen else 2
+        else:
+            han += 6 if menzen else 5
+    if _has_yakuhai_meld(melds, ctx):
+        for meld in melds:
+            if meld.meld_type == MeldType.Chi or not meld.tiles:
+                continue
+            kind = meld.tiles[0] // 4
+            if kind >= 31:
+                han += 1
+            if kind == 27 + ctx.player_wind:
+                han += 1
+            if kind == 27 + ctx.round_wind:
+                han += 1
+    if _is_toitoi_path(closed, melds) and all(
+        meld.meld_type != MeldType.Chi for meld in melds
+    ):
+        counts = _kind_counts(closed)
+        if all(count != 1 for count in counts):
+            han += 2
+    return han
+
+
+def _estimated_fu(closed: list[int], melds: list[Meld], ctx: HandContext) -> int:
+    fu = 20 + sum(_meld_fu(meld) for meld in melds) + _pair_fu(closed, ctx)
+    if not _is_menzen(melds):
+        fu += 10
+    return max(fu, 30 if not _is_menzen(melds) else 20)
+
+
+def _points_from_han_fu(han: int, fu: int, *, is_oya: bool) -> int:
+    if han <= 0:
+        return 0
+    base = _base_points(han, fu)
+    return _round_up_100(base * (6 if is_oya else 4))
+
+
+def _estimated_han_fu_points(
+    closed: list[int],
+    melds: list[Meld],
+    ctx: HandContext,
+) -> tuple[int, int, int]:
+    han = _estimated_han(closed, melds, ctx)
+    fu = _estimated_fu(closed, melds, ctx)
+    return (_points_from_han_fu(han, fu, is_oya=ctx.is_oya), han, fu)
+
+
+def _lookahead_han_fu_points(
+    closed: list[int],
+    melds: list[Meld],
+    visible: list[int],
+    ctx: HandContext,
+) -> tuple[int, int, int] | None:
+    used = set(_all_tiles(closed, melds))
+    expected_points = 0
+    best_han = 0
+    best_fu = 0
+    reached_tenpai = False
+    for kind in range(34):
+        remaining = 4 - visible[kind]
+        if remaining <= 0:
+            continue
+        draw_ids = _unused_win_tiles(kind, used)
+        drawn = [*closed, draw_ids[0]]
+        if not HandEvaluator(drawn, list(melds)).is_tenpai():
+            continue
+        points, han, fu = _tenpai_han_fu_points(drawn, melds, visible, ctx)
+        if points <= 0:
+            continue
+        reached_tenpai = True
+        expected_points += remaining * points
+        best_han = max(best_han, han)
+        best_fu = max(best_fu, fu)
+    if not reached_tenpai:
+        return None
+    return (expected_points, best_han, best_fu)
+
+
+def shape_han_fu_points(
+    closed: list[int],
+    melds: list[Meld],
+    visible: list[int],
+    ctx: HandContext,
+) -> tuple[int, int, int]:
+    """Return expected points, best han, and best fu for a shape."""
+    evaluator = HandEvaluator(list(closed), list(melds))
+    if evaluator.is_tenpai():
+        return _tenpai_han_fu_points(closed, melds, visible, ctx)
+    lookahead = _lookahead_han_fu_points(closed, melds, visible, ctx)
+    if lookahead is not None:
+        return lookahead
+    return _estimated_han_fu_points(closed, melds, ctx)
 
 
 def _kind_counts(tiles: list[int]) -> list[int]:

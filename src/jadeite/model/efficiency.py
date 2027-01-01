@@ -16,6 +16,7 @@ from jadeite.model.yaku import (
     HandContext,
     context_from_obs,
     has_open_yaku_path,
+    shape_han_fu_points,
     shape_has_yaku_wait,
     wait_has_yaku,
     winning_tile_has_yaku,
@@ -27,9 +28,10 @@ KAN_MELD_TYPES = (MeldType.Ankan, MeldType.Daiminkan, MeldType.Kakan)
 EARLY_GAME_OWN_DISCARDS = 6
 
 # Lower is better: no-yaku tenpai penalty, shanten, isolated junk discard,
-# -yaku ukeire, -ukeire, -dora held, discard class, red discard.
-Score = tuple[int, int, int, int, int, int, int, int]
-WORST_SCORE: Score = (1, 8, 1, 0, 0, 0, 2, 1)
+# -yaku ukeire, -ukeire, -expected points, -han, -fu, -dora held,
+# discard class, red discard.
+Score = tuple[int, int, int, int, int, int, int, int, int, int, int]
+WORST_SCORE: Score = (1, 8, 1, 0, 0, 0, 0, 0, 0, 2, 1)
 DEFAULT_DISCARD_RANKS = (1, 2)
 ImprovingDraw = tuple[int, int, int, int]
 
@@ -358,12 +360,16 @@ def shape_score(
         ctx,
         early_game=early_game,
     )
+    expected_points, han, fu = shape_han_fu_points(closed, melds, visible, ctx)
     return (
         no_yaku_tenpai,
         shanten,
         isolated_rank,
         -yaku_outs,
         -ukeire(closed, melds, visible, draws=draws),
+        -expected_points,
+        -han,
+        -fu,
         -_held_dora(closed, melds, ctx),
         class_rank,
         red_penalty,
@@ -402,10 +408,34 @@ def discard_score(
     )
 
 
-def _efficiency_key(score: Score) -> tuple[int, int, int, int, int, int]:
+def _efficiency_key(
+    score: Score,
+) -> tuple[int, int, int, int, int, int, int, int, int]:
     """Compare actions without early-game discard-class ranks."""
-    no_yaku, shanten, _isolated, yaku_outs, outs, dora_held, _class_rank, red = score
-    return (no_yaku, shanten, yaku_outs, outs, dora_held, red)
+    (
+        no_yaku,
+        shanten,
+        _isolated,
+        yaku_outs,
+        outs,
+        expected_points,
+        han,
+        fu,
+        dora_held,
+        _class_rank,
+        red,
+    ) = score
+    return (
+        no_yaku,
+        shanten,
+        yaku_outs,
+        outs,
+        expected_points,
+        han,
+        fu,
+        dora_held,
+        red,
+    )
 
 
 def _discard_cache_key(tile_id: int) -> tuple[int, bool]:
@@ -685,6 +715,7 @@ def call_score(
             dora_indicators=ctx.dora_indicators,
             riichi=False,
             kuitan=ctx.kuitan,
+            is_oya=ctx.is_oya,
         )
     if action.action_type in (
         ActionType.ANKAN,
@@ -716,6 +747,7 @@ def _open_call_context(decision: _DecisionState) -> HandContext:
         dora_indicators=ctx.dora_indicators,
         riichi=False,
         kuitan=ctx.kuitan,
+        is_oya=ctx.is_oya,
     )
 
 
