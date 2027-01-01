@@ -17,12 +17,6 @@ cp .env.example .env
 
 Put your RiichiLab bot token in `.env` as `RIICHI_BOT_TOKEN`. Create the bot at [riichi.dev](https://riichi.dev) with a GitHub account. Register a 4-player bot; the current policy uses `Observation`.
 
-## Development
-
-```bash
-uv run pre-commit run --all-files
-```
-
 ## RiichiLab
 
 New bots start pending and must pass a validation game before ranked play.
