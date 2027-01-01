@@ -1,13 +1,28 @@
 """Shanten and tile-efficiency helpers."""
 
-from riichienv import Action, ActionType, Meld, MeldType, Observation, calculate_shanten
+from riichienv import (
+    Action,
+    ActionType,
+    Meld,
+    MeldType,
+    Observation,
+    calculate_shanten,
+)
+
+from jadeite.model.yaku import (
+    HandContext,
+    context_from_obs,
+    shape_has_yaku_wait,
+    wait_has_yaku,
+    winning_tile_has_yaku,
+)
 
 N_TILE_TYPES = 34
 RED_FIVE_IDS = frozenset({16, 52, 88})
 KAN_MELD_TYPES = (MeldType.Ankan, MeldType.Daiminkan, MeldType.Kakan)
 
-# Lower is better: shanten, then negative ukeire, then red-five discard penalty.
-Score = tuple[int, int, int]
+# Lower is better: no-yaku tenpai penalty, shanten, -yaku ukeire, -ukeire, red discard.
+Score = tuple[int, int, int, int, int]
 
 
 def tile_kind(tile_id: int) -> int:
@@ -77,11 +92,15 @@ def _unused_tile_id(kind: int, used: list[int]) -> int | None:
     return None
 
 
-def ukeire(closed: list[int], melds: list[Meld], visible: list[int]) -> int:
-    """Count unseen tiles that lower shanten."""
+def _improving_draws(
+    closed: list[int],
+    melds: list[Meld],
+    visible: list[int],
+) -> list[tuple[int, int, int]]:
+    """Return improving draws as `(kind, draw_id, remaining)`."""
     base = calc_shanten(closed, melds)
     used = _used_tile_ids(closed, melds)
-    outs = 0
+    draws: list[tuple[int, int, int]] = []
     for kind in range(N_TILE_TYPES):
         remaining = 4 - visible[kind]
         if remaining <= 0:
@@ -90,6 +109,42 @@ def ukeire(closed: list[int], melds: list[Meld], visible: list[int]) -> int:
         if draw_id is None:
             continue
         if calc_shanten([*closed, draw_id], melds) < base:
+            draws.append((kind, draw_id, remaining))
+    return draws
+
+
+def ukeire(closed: list[int], melds: list[Meld], visible: list[int]) -> int:
+    """Count unseen tiles that lower shanten."""
+    draws = _improving_draws(closed, melds, visible)
+    return sum(remaining for _, _, remaining in draws)
+
+
+def yaku_ukeire(
+    closed: list[int],
+    melds: list[Meld],
+    visible: list[int],
+    ctx: HandContext,
+) -> int:
+    """Count improving tiles that keep a path to a yaku win."""
+    base = calc_shanten(closed, melds)
+    draws = _improving_draws(closed, melds, visible)
+    if base == 0:
+        return sum(
+            remaining
+            for kind, _, remaining in draws
+            if wait_has_yaku(closed, melds, kind, ctx)
+        )
+
+    outs = 0
+    for _, draw_id, remaining in draws:
+        drawn = [*closed, draw_id]
+        new_shanten = calc_shanten(drawn, melds)
+        if new_shanten > 0:
+            outs += remaining
+        elif new_shanten < 0:
+            if winning_tile_has_yaku(closed, melds, draw_id, ctx):
+                outs += remaining
+        elif shape_has_yaku_wait(drawn, melds, ctx):
             outs += remaining
     return outs
 
@@ -98,13 +153,21 @@ def shape_score(
     closed: list[int],
     melds: list[Meld],
     visible: list[int],
+    ctx: HandContext,
     *,
     discard_tile: int | None = None,
 ) -> Score:
     """Score a 13-tile-equivalent shape. Lower is better."""
     red_penalty = 1 if discard_tile in RED_FIVE_IDS else 0
+    shanten = calc_shanten(closed, melds)
+    yaku_outs = yaku_ukeire(closed, melds, visible, ctx)
+    no_yaku_tenpai = (
+        1 if shanten == 0 and not shape_has_yaku_wait(closed, melds, ctx) else 0
+    )
     return (
-        calc_shanten(closed, melds),
+        no_yaku_tenpai,
+        shanten,
+        -yaku_outs,
         -ukeire(closed, melds, visible),
         red_penalty,
     )
@@ -125,6 +188,7 @@ def discard_score(obs: Observation, discard_tile: int) -> Score:
         closed,
         player_melds(obs),
         visible_kind_counts(obs),
+        context_from_obs(obs),
         discard_tile=discard_tile,
     )
 
@@ -134,7 +198,7 @@ def best_discard(obs: Observation, discards: list[Action]) -> Action:
 
     def key(action: Action) -> Score:
         if action.tile is None:
-            return (8, 0, 1)
+            return (1, 8, 0, 0, 1)
         return discard_score(obs, action.tile)
 
     return min(discards, key=key)
@@ -144,6 +208,7 @@ def _best_discard_score_after_call(
     closed: list[int],
     melds: list[Meld],
     visible: list[int],
+    ctx: HandContext,
     claimed_tile: int | None,
 ) -> Score:
     best: Score | None = None
@@ -158,10 +223,10 @@ def _best_discard_score_after_call(
             continue
         remaining = list(closed)
         remaining.remove(tile_id)
-        score = shape_score(remaining, melds, visible, discard_tile=tile_id)
+        score = shape_score(remaining, melds, visible, ctx, discard_tile=tile_id)
         if best is None or score < best:
             best = score
-    return best if best is not None else (8, 0, 1)
+    return best if best is not None else (1, 8, 0, 0, 1)
 
 
 def _call_melds(obs: Observation, action: Action) -> tuple[list[int], list[Meld]]:
@@ -212,13 +277,28 @@ def call_score(obs: Observation, action: Action) -> Score:
     """Score the shape after a call and the best follow-up discard."""
     closed, melds = _call_melds(obs, action)
     visible = visible_kind_counts(obs)
+    ctx = context_from_obs(obs)
+    if action.action_type != ActionType.ANKAN:
+        ctx = HandContext(
+            player_wind=ctx.player_wind,
+            round_wind=ctx.round_wind,
+            dora_indicators=ctx.dora_indicators,
+            riichi=False,
+            kuitan=ctx.kuitan,
+        )
     if action.action_type in (
         ActionType.ANKAN,
         ActionType.DAIMINKAN,
         ActionType.KAKAN,
     ):
-        return shape_score(closed, melds, visible)
-    return _best_discard_score_after_call(closed, melds, visible, action.tile)
+        return shape_score(closed, melds, visible, ctx)
+    return _best_discard_score_after_call(
+        closed,
+        melds,
+        visible,
+        ctx,
+        action.tile,
+    )
 
 
 def choose_action(obs: Observation) -> Action:
@@ -263,6 +343,7 @@ def choose_action(obs: Observation) -> Action:
                     list(obs.hand),
                     player_melds(obs),
                     visible_kind_counts(obs),
+                    context_from_obs(obs),
                 ),
                 pass_action,
             ),
