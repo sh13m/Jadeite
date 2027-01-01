@@ -8,8 +8,13 @@ from riichienv import Action, ActionType, Observation
 class JadeiteAgent:
     """Jadeite agent class."""
 
-    def __init__(self, model: Any | None = None) -> None:  # noqa: ANN401
+    def __init__(
+        self,
+        pid: int,
+        model: Any | None = None,  # noqa: ANN401
+    ) -> None:
         """Initialize the agent."""
+        self.pid = pid
         self.model = model
 
     def act(self, obs: Observation) -> Action:
