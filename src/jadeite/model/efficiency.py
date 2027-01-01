@@ -27,9 +27,9 @@ KAN_MELD_TYPES = (MeldType.Ankan, MeldType.Daiminkan, MeldType.Kakan)
 EARLY_GAME_OWN_DISCARDS = 6
 
 # Lower is better: no-yaku tenpai penalty, shanten, isolated junk discard,
-# -yaku ukeire, -ukeire, discard class, red discard.
-Score = tuple[int, int, int, int, int, int, int]
-WORST_SCORE: Score = (1, 8, 1, 0, 0, 2, 1)
+# -yaku ukeire, -ukeire, -dora held, discard class, red discard.
+Score = tuple[int, int, int, int, int, int, int, int]
+WORST_SCORE: Score = (1, 8, 1, 0, 0, 0, 2, 1)
 DEFAULT_DISCARD_RANKS = (1, 2)
 ImprovingDraw = tuple[int, int, int, int]
 
@@ -74,6 +74,22 @@ def _dora_kind(indicator_id: int) -> int:
 
 def _is_dora_kind(kind: int, ctx: HandContext) -> bool:
     return any(_dora_kind(indicator) == kind for indicator in ctx.dora_indicators)
+
+
+def _tile_dora_value(tile_id: int, dora_kinds: list[int]) -> int:
+    value = sum(1 for dora_kind in dora_kinds if dora_kind == tile_kind(tile_id))
+    if tile_id in RED_FIVE_IDS:
+        value += 1
+    return value
+
+
+def _held_dora(closed: list[int], melds: list[Meld], ctx: HandContext) -> int:
+    """Count dora and aka-dora in the concealed tiles and melds."""
+    dora_kinds = [_dora_kind(indicator) for indicator in ctx.dora_indicators]
+    tiles = list(closed)
+    for meld in melds:
+        tiles.extend(meld.tiles)
+    return sum(_tile_dora_value(tile_id, dora_kinds) for tile_id in tiles)
 
 
 def _kind_counts(tiles: list[int]) -> list[int]:
@@ -348,6 +364,7 @@ def shape_score(
         isolated_rank,
         -yaku_outs,
         -ukeire(closed, melds, visible, draws=draws),
+        -_held_dora(closed, melds, ctx),
         class_rank,
         red_penalty,
     )
@@ -385,55 +402,46 @@ def discard_score(
     )
 
 
-def _efficiency_key(score: Score) -> tuple[int, int, int, int, int]:
+def _efficiency_key(score: Score) -> tuple[int, int, int, int, int, int]:
     """Compare actions without early-game discard-class ranks."""
-    no_yaku, shanten, _isolated, yaku_outs, outs, _class_rank, red = score
-    return (no_yaku, shanten, yaku_outs, outs, red)
+    no_yaku, shanten, _isolated, yaku_outs, outs, dora_held, _class_rank, red = score
+    return (no_yaku, shanten, yaku_outs, outs, dora_held, red)
+
+
+def _discard_cache_key(tile_id: int) -> tuple[int, bool]:
+    return (tile_kind(tile_id), tile_id in RED_FIVE_IDS)
 
 
 def _unique_discard_tiles(
     tiles: list[int],
     *,
     skip_kind: int | None = None,
-    prefer_non_red: bool = False,
 ) -> list[int]:
-    chosen: dict[int, int] = {}
-    order: list[int] = []
+    chosen: dict[tuple[int, bool], int] = {}
+    order: list[tuple[int, bool]] = []
     for tile_id in tiles:
         kind = tile_kind(tile_id)
         if skip_kind is not None and kind == skip_kind:
             continue
-        previous = chosen.get(kind)
-        if previous is None:
-            chosen[kind] = tile_id
-            order.append(kind)
-        elif (
-            prefer_non_red and previous in RED_FIVE_IDS and tile_id not in RED_FIVE_IDS
-        ):
-            chosen[kind] = tile_id
-    return [chosen[kind] for kind in order]
-
-
-def _score_with_red(score: Score, tile_id: int) -> Score:
-    if tile_id not in RED_FIVE_IDS:
-        return score
-    return (*score[:-1], 1)
+        key = _discard_cache_key(tile_id)
+        if key not in chosen:
+            chosen[key] = tile_id
+            order.append(key)
+    return [chosen[key] for key in order]
 
 
 def _first_best_discard(
     discards: list[Action],
-    kind_scores: dict[int, Score],
+    tile_scores: dict[tuple[int, bool], Score],
 ) -> tuple[Score, Action]:
     best_action: Action | None = None
     best_score: Score | None = None
     for action in discards:
         if action.tile is None:
             continue
-        kind = tile_kind(action.tile)
-        cached = kind_scores.get(kind)
-        if cached is None:
+        score = tile_scores.get(_discard_cache_key(action.tile))
+        if score is None:
             continue
-        score = _score_with_red(cached, action.tile)
         if best_score is None or score < best_score:
             best_score = score
             best_action = action
@@ -476,12 +484,10 @@ def _best_discard_from_tiles(
     *,
     early_game: bool,
     skip_kind: int | None = None,
-    prefer_non_red: bool = False,
-) -> tuple[Score, dict[int, Score]]:
+) -> tuple[Score, dict[tuple[int, bool], Score]]:
     candidates = _unique_discard_tiles(
         discard_tiles,
         skip_kind=skip_kind,
-        prefer_non_red=prefer_non_red,
     )
     if not candidates:
         return WORST_SCORE, {}
@@ -535,21 +541,23 @@ def _best_discard_from_tiles(
         ]
         if yaku_tenpai:
             scored = full_scores(yaku_tenpai)
-            kind_scores = {tile_kind(tile_id): score for score, tile_id in scored}
-            return min(kind_scores.values()), kind_scores
+            tile_scores = {
+                _discard_cache_key(tile_id): score for score, tile_id in scored
+            }
+            return min(tile_scores.values()), tile_scores
 
     positive_rows = [row for row in evaluated if row[2] > 0]
     if not positive_rows:
         scored = full_scores(tenpai_rows)
-        kind_scores = {tile_kind(tile_id): score for score, tile_id in scored}
-        return min(kind_scores.values()), kind_scores
+        tile_scores = {_discard_cache_key(tile_id): score for score, tile_id in scored}
+        return min(tile_scores.values()), tile_scores
 
     best_shanten = min(shanten for _, _, shanten in positive_rows)
     scored = full_scores(
         [row for row in positive_rows if row[2] == best_shanten],
     )
-    kind_scores = {tile_kind(tile_id): score for score, tile_id in scored}
-    return min(kind_scores.values()), kind_scores
+    tile_scores = {_discard_cache_key(tile_id): score for score, tile_id in scored}
+    return min(tile_scores.values()), tile_scores
 
 
 def best_discard(
@@ -560,7 +568,7 @@ def best_discard(
     """Choose the legal discard with the best shanten, ukeire, and early shape."""
     decision = _decision_state(obs) if decision is None else decision
     discard_tiles = [action.tile for action in discards if action.tile is not None]
-    _, kind_scores = _best_discard_from_tiles(
+    _, tile_scores = _best_discard_from_tiles(
         decision.hand,
         discard_tiles,
         decision.melds,
@@ -568,9 +576,8 @@ def best_discard(
         decision.visible,
         decision.ctx,
         early_game=decision.early_game,
-        prefer_non_red=True,
     )
-    _, action = _first_best_discard(discards, kind_scores)
+    _, action = _first_best_discard(discards, tile_scores)
     return action
 
 
@@ -579,7 +586,7 @@ def _best_discard_choice(
     decision: _DecisionState,
 ) -> tuple[Score, Action]:
     discard_tiles = [action.tile for action in discards if action.tile is not None]
-    _, kind_scores = _best_discard_from_tiles(
+    _, tile_scores = _best_discard_from_tiles(
         decision.hand,
         discard_tiles,
         decision.melds,
@@ -587,9 +594,8 @@ def _best_discard_choice(
         decision.visible,
         decision.ctx,
         early_game=decision.early_game,
-        prefer_non_red=True,
     )
-    return _first_best_discard(discards, kind_scores)
+    return _first_best_discard(discards, tile_scores)
 
 
 def _best_discard_score_after_call(
@@ -611,7 +617,6 @@ def _best_discard_score_after_call(
         ctx,
         early_game=early_game,
         skip_kind=claimed_kind,
-        prefer_non_red=False,
     )
     return score
 
