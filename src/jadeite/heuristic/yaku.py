@@ -12,10 +12,15 @@ from riichienv import (
     MeldType,
     Observation,
     WinResult,
-    calculate_shanten,
 )
 
-RED_FIVE_IDS = frozenset({16, 52, 88})
+from jadeite.heuristic.tiles import (
+    RED_FIVE_IDS,
+    calc_shanten,
+    dora_kind,
+    kind_counts,
+    tile_kind,
+)
 
 
 @dataclass(frozen=True)
@@ -58,28 +63,9 @@ def context_from_obs(
         round_wind=int(state["round_wind"]),
         dora_indicators=indicators,
         riichi=bool(declared[obs.player_id]) or riichi_legal,
-        dora_kinds=tuple(_dora_kind(indicator) for indicator in indicators),
+        dora_kinds=tuple(dora_kind(indicator) for indicator in indicators),
         is_oya=obs.player_id == oya,
     )
-
-
-def _dora_kind(indicator_id: int) -> int:
-    kind = indicator_id // 4
-    if kind < 27:
-        return kind - (kind % 9) + (kind % 9 + 1) % 9
-    if kind < 31:
-        return 27 + (kind - 27 + 1) % 4
-    return 31 + (kind - 31 + 1) % 3
-
-
-def _closed_shanten(closed: list[int], melds: list[Meld]) -> int:
-    tiles = list(closed)
-    for meld in melds:
-        meld_tiles = list(meld.tiles)
-        tiles.extend(meld_tiles[:3] if len(meld_tiles) == 4 else meld_tiles)
-    if not tiles:
-        return 8
-    return calculate_shanten(tiles)
 
 
 def _is_simple_kind(kind: int) -> bool:
@@ -106,7 +92,7 @@ def is_tanyao(
 ) -> bool:
     """Return whether every tile is a simple."""
     tiles = _all_tiles(closed, melds, win_tile)
-    return all(_is_simple_kind(tile_id // 4) for tile_id in tiles)
+    return all(_is_simple_kind(tile_kind(tile_id)) for tile_id in tiles)
 
 
 def _unused_win_tile(kind: int, used: set[int]) -> int:
@@ -327,7 +313,7 @@ def _is_terminal_or_honor(kind: int) -> bool:
 def _meld_fu(meld: Meld) -> int:
     if meld.meld_type == MeldType.Chi or not meld.tiles:
         return 0
-    terminal = _is_terminal_or_honor(meld.tiles[0] // 4)
+    terminal = _is_terminal_or_honor(tile_kind(meld.tiles[0]))
     kan = meld.meld_type in (MeldType.Ankan, MeldType.Daiminkan, MeldType.Kakan)
     if meld.meld_type == MeldType.Ankan or (kan and not meld.opened):
         return 32 if terminal else 16
@@ -342,14 +328,14 @@ def _held_dora_han(closed: list[int], melds: list[Meld], ctx: HandContext) -> in
     tiles = _all_tiles(closed, melds)
     han = 0
     for tile_id in tiles:
-        han += sum(1 for dora_kind in ctx.dora_kinds if dora_kind == tile_id // 4)
+        han += sum(1 for dora in ctx.dora_kinds if dora == tile_kind(tile_id))
         if tile_id in RED_FIVE_IDS:
             han += 1
     return han
 
 
 def _pair_fu(closed: list[int], ctx: HandContext) -> int:
-    counts = _kind_counts(closed)
+    counts = kind_counts(closed)
     fu = 0
     for kind, count in enumerate(counts):
         if count < 2:
@@ -368,8 +354,8 @@ def _estimated_han(closed: list[int], melds: list[Meld], ctx: HandContext) -> in
         han += 1
     if ctx.kuitan and is_tanyao(closed, melds):
         han += 1
-    suits = {(tile_id // 4) // 9 for tile_id in tiles if tile_id // 4 < 27}
-    honors = any(tile_id // 4 >= 27 for tile_id in tiles)
+    suits = {tile_kind(tile_id) // 9 for tile_id in tiles if tile_kind(tile_id) < 27}
+    honors = any(tile_kind(tile_id) >= 27 for tile_id in tiles)
     if len(suits) == 1:
         menzen = _is_menzen(melds)
         if honors:
@@ -380,7 +366,7 @@ def _estimated_han(closed: list[int], melds: list[Meld], ctx: HandContext) -> in
         for meld in melds:
             if meld.meld_type == MeldType.Chi or not meld.tiles:
                 continue
-            kind = meld.tiles[0] // 4
+            kind = tile_kind(meld.tiles[0])
             if kind >= 31:
                 han += 1
             if kind == 27 + ctx.player_wind:
@@ -390,7 +376,7 @@ def _estimated_han(closed: list[int], melds: list[Meld], ctx: HandContext) -> in
     if _is_toitoi_path(closed, melds) and all(
         meld.meld_type != MeldType.Chi for meld in melds
     ):
-        counts = _kind_counts(closed)
+        counts = kind_counts(closed)
         if all(count != 1 for count in counts):
             han += 2
     return han
@@ -463,20 +449,13 @@ def shape_han_fu_points(
     if evaluator.is_tenpai():
         return _tenpai_han_fu_points(closed, melds, visible, ctx)
     if shanten is None:
-        shanten = _closed_shanten(closed, melds)
+        shanten = calc_shanten(closed, melds)
     if shanten != 1:
         return _estimated_han_fu_points(closed, melds, ctx)
     lookahead = _lookahead_han_fu_points(closed, melds, visible, ctx)
     if lookahead is not None:
         return lookahead
     return _estimated_han_fu_points(closed, melds, ctx)
-
-
-def _kind_counts(tiles: list[int]) -> list[int]:
-    counts = [0] * 34
-    for tile_id in tiles:
-        counts[tile_id // 4] += 1
-    return counts
 
 
 def _is_yakuhai_kind(kind: int, ctx: HandContext) -> bool:
@@ -489,20 +468,20 @@ def _has_yakuhai_meld(melds: list[Meld], ctx: HandContext) -> bool:
     for meld in melds:
         if meld.meld_type == MeldType.Chi or not meld.tiles:
             continue
-        if _is_yakuhai_kind(meld.tiles[0] // 4, ctx):
+        if _is_yakuhai_kind(tile_kind(meld.tiles[0]), ctx):
             return True
     return False
 
 
 def _is_honitsu(tiles: list[int]) -> bool:
-    suits = {(tile_id // 4) // 9 for tile_id in tiles if tile_id // 4 < 27}
+    suits = {tile_kind(tile_id) // 9 for tile_id in tiles if tile_kind(tile_id) < 27}
     return len(suits) == 1
 
 
 def _is_toitoi_path(closed: list[int], melds: list[Meld]) -> bool:
     if any(meld.meld_type == MeldType.Chi for meld in melds):
         return False
-    singles = sum(1 for count in _kind_counts(closed) if count == 1)
+    singles = sum(1 for count in kind_counts(closed) if count == 1)
     return singles <= 2
 
 

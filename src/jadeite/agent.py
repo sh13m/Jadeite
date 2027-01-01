@@ -4,7 +4,7 @@ from typing import Any
 
 from riichienv import Action, Observation
 
-from jadeite.model.efficiency import choose_action
+from jadeite.heuristic import choose_action
 
 
 class JadeiteAgent:

@@ -1,5 +1,1 @@
-"""Model module."""
-
-from .agent import JadeiteAgent
-
-__all__ = ["JadeiteAgent"]
+"""TBD: Learned models for Jadeite."""

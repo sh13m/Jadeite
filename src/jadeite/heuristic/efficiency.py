@@ -9,10 +9,19 @@ from riichienv import (
     Meld,
     MeldType,
     Observation,
-    calculate_shanten,
 )
 
-from jadeite.model.yaku import (
+from jadeite.heuristic.tiles import (
+    N_TILE_TYPES,
+    RED_FIVE_IDS,
+    calc_shanten,
+    discard_cache_key,
+    is_terminal_kind,
+    kind_counts,
+    meld_shanten_tiles,
+    tile_kind,
+)
+from jadeite.heuristic.yaku import (
     HandContext,
     context_from_obs,
     has_open_yaku_path,
@@ -22,9 +31,6 @@ from jadeite.model.yaku import (
     winning_tile_has_yaku,
 )
 
-N_TILE_TYPES = 34
-RED_FIVE_IDS = frozenset({16, 52, 88})
-KAN_MELD_TYPES = (MeldType.Ankan, MeldType.Daiminkan, MeldType.Kakan)
 EARLY_GAME_OWN_DISCARDS = 6
 
 # Lower is better: no-yaku tenpai penalty, shanten, isolated junk discard,
@@ -37,7 +43,7 @@ ImprovingDraw = tuple[int, int, int, int]
 
 
 @dataclass(frozen=True)
-class _DecisionState:
+class DecisionState:
     """Cached observation data reused across one decision."""
 
     hand: list[int]
@@ -48,15 +54,6 @@ class _DecisionState:
     early_game: bool
     actions: list[Action]
     state: dict[str, Any]
-
-
-def tile_kind(tile_id: int) -> int:
-    """Return the 34-format kind for a 136-format tile id."""
-    return tile_id // 4
-
-
-def _is_terminal_kind(kind: int) -> bool:
-    return kind < 27 and kind % 9 in (0, 8)
 
 
 def _is_yakuhai_kind(kind: int, ctx: HandContext) -> bool:
@@ -83,13 +80,6 @@ def _held_dora(closed: list[int], melds: list[Meld], ctx: HandContext) -> int:
     for meld in melds:
         tiles.extend(meld.tiles)
     return sum(_tile_dora_value(tile_id, dora_kinds) for tile_id in tiles)
-
-
-def _kind_counts(tiles: list[int]) -> list[int]:
-    counts = [0] * N_TILE_TYPES
-    for tile_id in tiles:
-        counts[tile_kind(tile_id)] += 1
-    return counts
 
 
 def _is_isolated_kind(kind: int, counts: list[int]) -> bool:
@@ -130,39 +120,12 @@ def _early_discard_ranks(
     if _is_dora_kind(kind, ctx) or _is_yakuhai_kind(kind, ctx):
         return (1, 3)
 
-    isolated = _is_isolated_kind(kind, _kind_counts([*closed_after, discard_tile]))
+    isolated = _is_isolated_kind(kind, kind_counts([*closed_after, discard_tile]))
     if kind >= 27:
         return (0 if isolated else 1, 0)
-    if _is_terminal_kind(kind):
+    if is_terminal_kind(kind):
         return (0 if isolated else 1, 1)
     return DEFAULT_DISCARD_RANKS
-
-
-def _meld_tiles_for_shanten(meld: Meld) -> list[int]:
-    tiles = list(meld.tiles)
-    if meld.meld_type in KAN_MELD_TYPES or len(tiles) == 4:
-        return tiles[:3]
-    return tiles
-
-
-def _meld_shanten_tiles(melds: list[Meld]) -> list[int]:
-    tiles: list[int] = []
-    for meld in melds:
-        tiles.extend(_meld_tiles_for_shanten(meld))
-    return tiles
-
-
-def calc_shanten(
-    closed: list[int],
-    melds: list[Meld],
-    meld_tiles: list[int] | None = None,
-) -> int:
-    """Return shanten for a concealed hand plus completed melds."""
-    tiles = list(closed)
-    tiles.extend(_meld_shanten_tiles(melds) if meld_tiles is None else meld_tiles)
-    if not tiles:
-        return 8
-    return calculate_shanten(tiles)
 
 
 def player_melds(
@@ -201,17 +164,18 @@ def visible_kind_counts(
     return counts
 
 
-def _decision_state(
+def decision_state(
     obs: Observation,
     actions: list[Action] | None = None,
-) -> _DecisionState:
+) -> DecisionState:
+    """Build cached observation data for one decision."""
     state = obs.to_dict()
     actions = obs.legal_actions() if actions is None else actions
     melds = player_melds(obs, state)
-    return _DecisionState(
+    return DecisionState(
         hand=list(obs.hand),
         melds=melds,
-        meld_tiles=_meld_shanten_tiles(melds),
+        meld_tiles=meld_shanten_tiles(melds),
         visible=visible_kind_counts(obs, state),
         ctx=context_from_obs(obs, actions=actions, state=state),
         early_game=is_early_game(obs, state),
@@ -243,7 +207,7 @@ def _improving_draws(
     meld_tiles: list[int] | None = None,
 ) -> list[ImprovingDraw]:
     """Return improving draws as `(kind, draw_id, remaining, new_shanten)`."""
-    meld_tiles = _meld_shanten_tiles(melds) if meld_tiles is None else meld_tiles
+    meld_tiles = meld_shanten_tiles(melds) if meld_tiles is None else meld_tiles
     base = (
         calc_shanten(closed, melds, meld_tiles)
         if base_shanten is None
@@ -328,7 +292,7 @@ def shape_score(
 ) -> Score:
     """Score a 13-tile-equivalent shape. Lower is better."""
     red_penalty = 1 if discard_tile in RED_FIVE_IDS else 0
-    meld_tiles = _meld_shanten_tiles(melds) if meld_tiles is None else meld_tiles
+    meld_tiles = meld_shanten_tiles(melds) if meld_tiles is None else meld_tiles
     shanten = (
         calc_shanten(closed, melds, meld_tiles)
         if base_shanten is None
@@ -389,10 +353,10 @@ def _closed_without(hand: list[int], discard_tile: int) -> list[int]:
 def discard_score(
     obs: Observation,
     discard_tile: int,
-    decision: _DecisionState | None = None,
+    decision: DecisionState | None = None,
 ) -> Score:
     """Score the hand left after discarding one tile."""
-    decision = _decision_state(obs) if decision is None else decision
+    decision = decision_state(obs) if decision is None else decision
     closed = _closed_without(decision.hand, discard_tile)
     return shape_score(
         closed,
@@ -405,7 +369,7 @@ def discard_score(
     )
 
 
-def _efficiency_key(
+def efficiency_key(
     score: Score,
 ) -> tuple[int, int, int, int, int, int, int, int, int]:
     """Compare actions without early-game discard-class ranks."""
@@ -435,10 +399,6 @@ def _efficiency_key(
     )
 
 
-def _discard_cache_key(tile_id: int) -> tuple[int, bool]:
-    return (tile_kind(tile_id), tile_id in RED_FIVE_IDS)
-
-
 def _unique_discard_tiles(
     tiles: list[int],
     *,
@@ -450,7 +410,7 @@ def _unique_discard_tiles(
         kind = tile_kind(tile_id)
         if skip_kind is not None and kind == skip_kind:
             continue
-        key = _discard_cache_key(tile_id)
+        key = discard_cache_key(tile_id)
         if key not in chosen:
             chosen[key] = tile_id
             order.append(key)
@@ -466,7 +426,7 @@ def _first_best_discard(
     for action in discards:
         if action.tile is None:
             continue
-        score = tile_scores.get(_discard_cache_key(action.tile))
+        score = tile_scores.get(discard_cache_key(action.tile))
         if score is None:
             continue
         if best_score is None or score < best_score:
@@ -526,7 +486,7 @@ def _best_discard_from_tiles(
         cached = (
             None
             if shanten_cache is None
-            else shanten_cache.get(_discard_cache_key(tile_id))
+            else shanten_cache.get(discard_cache_key(tile_id))
         )
         shanten = calc_shanten(closed, melds, meld_tiles) if cached is None else cached
         evaluated.append((tile_id, closed, shanten))
@@ -574,31 +534,31 @@ def _best_discard_from_tiles(
         if yaku_tenpai:
             scored = full_scores(yaku_tenpai)
             tile_scores = {
-                _discard_cache_key(tile_id): score for score, tile_id in scored
+                discard_cache_key(tile_id): score for score, tile_id in scored
             }
             return min(tile_scores.values()), tile_scores
 
     positive_rows = [row for row in evaluated if row[2] > 0]
     if not positive_rows:
         scored = full_scores(tenpai_rows)
-        tile_scores = {_discard_cache_key(tile_id): score for score, tile_id in scored}
+        tile_scores = {discard_cache_key(tile_id): score for score, tile_id in scored}
         return min(tile_scores.values()), tile_scores
 
     best_shanten = min(shanten for _, _, shanten in positive_rows)
     scored = full_scores(
         [row for row in positive_rows if row[2] == best_shanten],
     )
-    tile_scores = {_discard_cache_key(tile_id): score for score, tile_id in scored}
+    tile_scores = {discard_cache_key(tile_id): score for score, tile_id in scored}
     return min(tile_scores.values()), tile_scores
 
 
 def best_discard(
     obs: Observation,
     discards: list[Action],
-    decision: _DecisionState | None = None,
+    decision: DecisionState | None = None,
 ) -> Action:
     """Choose the legal discard with the best shanten, ukeire, and early shape."""
-    decision = _decision_state(obs) if decision is None else decision
+    decision = decision_state(obs) if decision is None else decision
     discard_tiles = [action.tile for action in discards if action.tile is not None]
     _, tile_scores = _best_discard_from_tiles(
         decision.hand,
@@ -613,9 +573,9 @@ def best_discard(
     return action
 
 
-def _best_discard_choice(
+def best_discard_choice(
     discards: list[Action],
-    decision: _DecisionState,
+    decision: DecisionState,
     shanten_cache: dict[tuple[int, bool], int] | None = None,
 ) -> tuple[Score, Action]:
     discard_tiles = [action.tile for action in discards if action.tile is not None]
@@ -633,7 +593,7 @@ def _best_discard_choice(
 
 
 def discard_shanten_cache(
-    decision: _DecisionState,
+    decision: DecisionState,
     discards: list[Action],
 ) -> dict[tuple[int, bool], int]:
     """Return shanten after each unique legal discard."""
@@ -641,7 +601,7 @@ def discard_shanten_cache(
     tiles = [action.tile for action in discards if action.tile is not None]
     for tile_id in _unique_discard_tiles(tiles):
         closed = _closed_without(decision.hand, tile_id)
-        cache[_discard_cache_key(tile_id)] = calc_shanten(
+        cache[discard_cache_key(tile_id)] = calc_shanten(
             closed,
             decision.melds,
             decision.meld_tiles,
@@ -663,7 +623,7 @@ def _best_discard_score_after_call(
         closed,
         closed,
         melds,
-        _meld_shanten_tiles(melds),
+        meld_shanten_tiles(melds),
         visible,
         ctx,
         early_game=early_game,
@@ -675,7 +635,7 @@ def _best_discard_score_after_call(
 def _call_melds(
     obs: Observation,
     action: Action,
-    decision: _DecisionState | None = None,
+    decision: DecisionState | None = None,
 ) -> tuple[list[int], list[Meld]]:
     hand = list(obs.hand)
     melds = player_melds(obs) if decision is None else list(decision.melds)
@@ -723,10 +683,10 @@ def _call_melds(
 def call_score(
     obs: Observation,
     action: Action,
-    decision: _DecisionState | None = None,
+    decision: DecisionState | None = None,
 ) -> Score:
     """Score the shape after a call and the best follow-up discard."""
-    decision = _decision_state(obs) if decision is None else decision
+    decision = decision_state(obs) if decision is None else decision
     closed, melds = _call_melds(obs, action, decision)
     ctx = decision.ctx
     if action.action_type != ActionType.ANKAN:
@@ -761,7 +721,7 @@ def call_score(
     )
 
 
-def _open_call_context(decision: _DecisionState) -> HandContext:
+def _open_call_context(decision: DecisionState) -> HandContext:
     ctx = decision.ctx
     return HandContext(
         player_wind=ctx.player_wind,
@@ -777,13 +737,13 @@ def _open_call_context(decision: _DecisionState) -> HandContext:
 def call_has_yaku(
     obs: Observation,
     action: Action,
-    decision: _DecisionState | None = None,
+    decision: DecisionState | None = None,
 ) -> bool:
     """Return whether an open call still leaves a yaku in the hand."""
     if action.action_type == ActionType.ANKAN:
         return True
 
-    decision = _decision_state(obs) if decision is None else decision
+    decision = decision_state(obs) if decision is None else decision
     closed, melds = _call_melds(obs, action, decision)
     ctx = _open_call_context(decision)
     if action.action_type not in (ActionType.CHI, ActionType.PON):
@@ -803,87 +763,3 @@ def call_has_yaku(
         if has_open_yaku_path(remaining, melds, ctx):
             return True
     return False
-
-
-def choose_action(obs: Observation) -> Action:
-    """Pick a legal action by win, fold, riichi, then tile efficiency."""
-    actions = obs.legal_actions()
-    for action in actions:
-        if action.action_type in (ActionType.TSUMO, ActionType.RON):
-            return action
-
-    discards = [
-        action for action in actions if action.action_type == ActionType.DISCARD
-    ]
-    calls = [
-        action
-        for action in actions
-        if action.action_type
-        in (
-            ActionType.CHI,
-            ActionType.PON,
-            ActionType.DAIMINKAN,
-            ActionType.ANKAN,
-            ActionType.KAKAN,
-        )
-    ]
-    pass_action = next(
-        (action for action in actions if action.action_type == ActionType.PASS),
-        None,
-    )
-
-    decision = _decision_state(obs, actions)
-    from jadeite.model.defense import safest_discard, should_fold
-
-    shanten_cache = discard_shanten_cache(decision, discards) if discards else {}
-    if should_fold(
-        obs,
-        discards,
-        state=decision.state,
-        ctx=decision.ctx,
-        decision=decision,
-        shanten_cache=shanten_cache,
-    ):
-        if discards:
-            return safest_discard(
-                obs,
-                discards,
-                state=decision.state,
-                decision=decision,
-            )
-        if pass_action is not None:
-            return pass_action
-
-    for action in actions:
-        if action.action_type == ActionType.RIICHI:
-            return action
-
-    candidates: list[tuple[Score, Action]] = []
-    if discards:
-        score, discard = _best_discard_choice(discards, decision, shanten_cache)
-        if discard.tile is not None:
-            candidates.append((score, discard))
-    if pass_action is not None:
-        candidates.append(
-            (
-                shape_score(
-                    decision.hand,
-                    decision.melds,
-                    decision.visible,
-                    decision.ctx,
-                    early_game=decision.early_game,
-                    meld_tiles=decision.meld_tiles,
-                ),
-                pass_action,
-            ),
-        )
-    for call in calls:
-        if call_has_yaku(obs, call, decision):
-            candidates.append((call_score(obs, call, decision), call))
-
-    if candidates:
-        candidates.sort(key=lambda item: _efficiency_key(item[0]))
-        return candidates[0][1]
-    if pass_action is not None:
-        return pass_action
-    return Action(ActionType.PASS)

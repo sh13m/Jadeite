@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 from riichienv import Observation
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from jadeite.model import JadeiteAgent
+from jadeite.agent import JadeiteAgent
 
 VALIDATE_URL = "wss://game.riichi.dev/ws/validate"
 RANKED_URL = "wss://game.riichi.dev/ws/ranked"

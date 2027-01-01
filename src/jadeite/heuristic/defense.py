@@ -5,15 +5,14 @@ from typing import Any
 
 from riichienv import Action, Meld, Observation
 
-from jadeite.model.efficiency import (
-    _DecisionState,
-    calc_shanten,
+from jadeite.heuristic.efficiency import (
+    DecisionState,
     discard_score,
     player_melds,
-    tile_kind,
     visible_kind_counts,
 )
-from jadeite.model.yaku import HandContext, context_from_obs, shape_han_fu_points
+from jadeite.heuristic.tiles import calc_shanten, discard_cache_key, tile_kind
+from jadeite.heuristic.yaku import HandContext, context_from_obs, shape_han_fu_points
 
 COMEBACK_GAP = 8000
 CRUSHING_GAP = 12000
@@ -234,7 +233,7 @@ def _threat_value(
 def _best_discard_shanten(
     obs: Observation,
     discards: list[Action],
-    decision: _DecisionState | None,
+    decision: DecisionState | None,
     shanten_cache: dict[tuple[int, bool], int] | None,
 ) -> tuple[int, list[int]]:
     if decision is None:
@@ -254,7 +253,7 @@ def _best_discard_shanten(
     best_tiles: list[int] = []
     seen: set[tuple[int, bool]] = set()
     for tile_id in tiles:
-        key = (tile_kind(tile_id), tile_id in {16, 52, 88})
+        key = discard_cache_key(tile_id)
         if key in seen:
             continue
         seen.add(key)
@@ -276,7 +275,7 @@ def _best_shape_value(
     obs: Observation,
     best_tiles: list[int],
     ctx: HandContext,
-    decision: _DecisionState | None,
+    decision: DecisionState | None,
     shanten: int,
 ) -> int:
     hand = list(obs.hand) if decision is None else decision.hand
@@ -319,7 +318,7 @@ def should_fold(
     *,
     state: dict[str, Any] | None = None,
     ctx: HandContext | None = None,
-    decision: _DecisionState | None = None,
+    decision: DecisionState | None = None,
     shanten_cache: dict[tuple[int, bool], int] | None = None,
 ) -> bool:
     """Return whether the current hand should switch to defense."""
@@ -423,7 +422,7 @@ def safest_discard(
     discards: list[Action],
     *,
     state: dict[str, Any] | None = None,
-    decision: _DecisionState | None = None,
+    decision: DecisionState | None = None,
 ) -> Action:
     """Choose the safest legal discard, then the best efficiency."""
     state = obs.to_dict() if state is None else state
@@ -461,7 +460,7 @@ def safest_discard(
     for action in safest:
         if action.tile is None:
             continue
-        key = (tile_kind(action.tile), action.tile in {16, 52, 88})
+        key = discard_cache_key(action.tile)
         score = scored.get(key)
         if score is None:
             score = discard_score(obs, action.tile, decision)
