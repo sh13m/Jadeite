@@ -52,14 +52,14 @@ uv run jadeite-train --run-dir runs/field-ppo --iterations 2000 --resume
 uv run jadeite-train --run-dir runs/field-ppo-2 --init-from runs/field-ppo/best.pt
 ```
 
-Training periodically plays the policy against three opponents. Rank 2.5 is an even result. The default opponents are the heuristic. `JADEITE_EVAL_OPPONENTS` takes one bot for all three seats, or three comma-separated bots. Each bot is `heuristic` or a checkpoint:
+Training periodically evaluates against three opponents. Rank 2.5 is even. The default is the heuristic. `JADEITE_EVAL_OPPONENTS` is one bot, or three separated by commas. Each is `heuristic` or a checkpoint:
 
 ```bash
 JADEITE_EVAL_OPPONENTS=runs/field-ppo/best.pt
 JADEITE_EVAL_OPPONENTS=heuristic,runs/field-ppo/best.pt,runs/other/best.pt
 ```
 
-A run directory holds `latest.pt`, `best.pt`, `config.json`, and `log.jsonl`. `config.json` stores the training flags, and each start appends that config to `log.jsonl`. `best.pt` is the checkpoint with the best evaluation rank. Once it exists, changing opponents requires a new run with `--init-from`.
+A run directory holds `latest.pt`, `best.pt`, `config.json`, and `log.jsonl`. `best.pt` is the best evaluation so far. After it exists, changing opponents needs a new run with `--init-from`.
 
 ### `--resume` and `--init-from`
 
@@ -85,7 +85,7 @@ uv run jadeite-train --run-dir runs/field-ppo-2 --init-from runs/field-ppo/best.
 
 `--init-from` reads the checkpoint and leaves that file unchanged. The new run starts at iteration 0, so `--iterations 300` trains for 300 iterations.
 
-`--resume` and `--init-from` reuse the saved flags. A flag written on the command line overrides the saved value. If a run has no `config.json` yet, the next start creates one from the checkpoint and the current command.
+On resume, model size and `--imitation` stay as saved, and `--learning-rate` only sets the policy maximum. Other flags come from `config.json` unless passed again. A missing `config.json` is created on the next start.
 
 ### Training options
 
@@ -124,8 +124,6 @@ Model size:
 | `--layers N` | `4` | Attention blocks. |
 | `--heads N` | `4` | Attention heads. |
 | `--history N` | `32` | Decisions of the current hand the policy can see, including the current one. `0` disables history. |
-
-On resume, the saved learning rates stay in the checkpoint. `--learning-rate` only sets the policy maximum.
 
 ## License
 
