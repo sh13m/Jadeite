@@ -26,7 +26,9 @@ from jadeite.model.features import (
 )
 
 GAME_MODE = "4p-red-half"
-ALL_SEATS = (0, 1, 2, 3)
+# Who plays a seat: the heuristic, or the number of a model run by the caller.
+HEURISTIC = -1
+SELF_PLAY = (0, 0, 0, 0)
 
 
 @dataclass(frozen=True)
@@ -44,10 +46,10 @@ class RewardConfig:
 
 @dataclass(frozen=True)
 class Game:
-    """One game to play. The heuristic plays every seat not in `seats`."""
+    """One game to play, and who plays each seat."""
 
     seed: int
-    seats: tuple[int, ...] = ALL_SEATS
+    players: tuple[int, ...] = SELF_PLAY
 
 
 class GameResult(NamedTuple):
@@ -59,7 +61,7 @@ class GameResult(NamedTuple):
 
 
 class Decisions(NamedTuple):
-    """Decisions waiting for the model, and what happened since the last ones.
+    """Decisions waiting for the models, and what happened since the last ones.
 
     `slots` is `env * 4 + seat`. `rewards` and `dones` describe the step that led
     here, so they belong to each slot's previous decision, not to these ones.
@@ -70,6 +72,7 @@ class Decisions(NamedTuple):
     mask: BoolArray  # (n, N_ACTIONS)
     hidden: FloatArray  # (n, N_TILES, N_HIDDEN_FEATURES)
     slots: NDArray[np.int64]  # (n,)
+    players: NDArray[np.int64]  # (n,) the number of the model that must decide
     expert: NDArray[np.int64]  # (n,) the heuristic's action, or -1 if not asked for
     rewards: NDArray[np.float32]  # (envs * 4,)
     dones: BoolArray  # (envs * 4,)
@@ -90,17 +93,17 @@ class _Table:
         self._sort(observations)
 
     def _sort(self, observations: dict[int, Observation]) -> None:
-        """Answer heuristic seats now and queue the model's seats."""
+        """Answer heuristic seats now and queue the models' seats."""
         self.waiting = []
         self.ready = {}
         for seat, obs in observations.items():
-            if seat in self.game.seats:
-                self.waiting.append(obs)
-            else:
+            if self.game.players[seat] == HEURISTIC:
                 self.ready[seat] = choose_action(obs)
+            else:
+                self.waiting.append(obs)
 
     def advance(self, actions: list[int]) -> None:
-        """Play the model's actions, then run until it must act again."""
+        """Play the models' actions, then run until one must act again."""
         for obs, chosen in zip(self.waiting, actions, strict=True):
             self.ready[obs.player_id] = legal_actions_by_id(obs)[chosen]
         self._sort(self.env.step(self.ready))
@@ -138,7 +141,7 @@ class EnvBatch:
             self._start_next(index)
 
     def _start_next(self, index: int) -> None:
-        """Start the next game that needs the model, if any are left."""
+        """Start the next game that needs a model, if any are left."""
         self.tables[index] = None
         for game in self.games:
             table = _Table(game)
@@ -185,7 +188,7 @@ class EnvBatch:
     def decisions(self) -> Decisions:
         """Encode every waiting decision."""
         waiting = [
-            (index * N_PLAYERS + obs.player_id, obs, table.env)
+            (index * N_PLAYERS + obs.player_id, obs, table)
             for index, table in enumerate(self.tables)
             if table is not None
             for obs in table.waiting
@@ -196,11 +199,13 @@ class EnvBatch:
         mask = np.empty((n, N_ACTIONS), dtype=np.bool_)
         hidden = np.empty((n, N_TILES, N_HIDDEN_FEATURES), dtype=np.float16)
         slots = np.empty(n, dtype=np.int64)
+        players = np.empty(n, dtype=np.int64)
         expert = np.full(n, -1, dtype=np.int64)
-        for row, (slot, obs, env) in enumerate(waiting):
+        for row, (slot, obs, game_table) in enumerate(waiting):
             tiles[row], table_state[row], mask[row] = encode_observation(obs)
-            hidden[row] = encode_hidden_hands(env.hands, obs.player_id)
+            hidden[row] = encode_hidden_hands(game_table.env.hands, obs.player_id)
             slots[row] = slot
+            players[row] = game_table.game.players[obs.player_id]
             if self.expert:
                 expert[row] = action_id(choose_action(obs))
         return Decisions(
@@ -209,6 +214,7 @@ class EnvBatch:
             mask,
             hidden,
             slots,
+            players,
             expert,
             self.rewards.reshape(-1).copy(),
             self.dones.reshape(-1).copy(),
@@ -303,6 +309,7 @@ class WorkerPool:
                     for part, offset in zip(parts, self.slot_offsets, strict=True)
                 ],
             ),
+            np.concatenate([part.players for part in parts]),
             np.concatenate([part.expert for part in parts]),
             np.concatenate([part.rewards for part in parts]),
             np.concatenate([part.dones for part in parts]),

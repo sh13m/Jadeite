@@ -1,12 +1,23 @@
-"""Measure a policy against three copies of the heuristic."""
+"""Measure a policy against the heuristic or earlier checkpoints."""
 
+import hashlib
+from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
+import torch
 
+from jadeite.config import HEURISTIC_NAME
 from jadeite.model.features import N_PLAYERS
 from jadeite.model.network import Actor
-from jadeite.training.env import Game, GameResult, RewardConfig, WorkerPool
+from jadeite.model.policy import load_actor
+from jadeite.training.env import (
+    HEURISTIC,
+    Game,
+    GameResult,
+    RewardConfig,
+    WorkerPool,
+)
 from jadeite.training.rollout import sample_actions
 
 # Far from the self-play seeds, so evaluation walls are never trained on.
@@ -23,11 +34,50 @@ class Evaluation(NamedTuple):
     average_score: float
 
 
-def evaluate(actor: Actor, games: int, envs: int, workers: int) -> Evaluation:
+class Opponents:
+    """The bots in the other three seats. They stay the same for a whole run."""
+
+    def __init__(self, paths: list[Path | None], device: torch.device) -> None:
+        """Load each checkpoint once. None stands for the heuristic."""
+        self.actors: list[Actor] = []
+        numbers: dict[Path | None, int] = {None: HEURISTIC}
+        names = {None: HEURISTIC_NAME}
+        # Checkpoints are told apart by content, since a path can be renamed or
+        # its file replaced by later training.
+        digests = {None: HEURISTIC_NAME}
+        for path in paths:
+            if path is None or path in numbers:
+                continue
+            actor, iteration = load_actor(path, device)
+            self.actors.append(actor)
+            numbers[path] = len(self.actors)  # 0 is the model being evaluated
+            names[path] = f"{path.parent.name}/{path.name} (iteration {iteration})"
+            digests[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.players = [numbers[path] for path in paths]
+        self.names = [names[path] for path in paths]
+        self.identity = [digests[path] for path in paths]
+
+    def __str__(self) -> str:
+        """Name each different bot once."""
+        return ", ".join(dict.fromkeys(self.names))
+
+    def seated_around(self, seat: int) -> tuple[int, ...]:
+        """Return who plays each seat when the evaluated model has `seat`."""
+        players = [0, *self.players]
+        return tuple(players[(other - seat) % N_PLAYERS] for other in range(N_PLAYERS))
+
+
+def evaluate(
+    actor: Actor,
+    opponents: Opponents,
+    games: int,
+    envs: int,
+    workers: int,
+) -> Evaluation:
     """Play 1v3, repeating each seed with the model in every seat."""
     seeds = max(games // N_PLAYERS, 1)
     schedule = [
-        Game(EVALUATION_SEED + seed, (seat,))
+        Game(EVALUATION_SEED + seed, opponents.seated_around(seat))
         for seed in range(seeds)
         for seat in range(N_PLAYERS)
     ]
@@ -37,20 +87,24 @@ def evaluate(actor: Actor, games: int, envs: int, workers: int) -> Evaluation:
         now = pool.current
         results.extend(now.results)
         while len(now.slots):
-            actions, _ = sample_actions(
-                actor,
-                now.tiles,
-                now.table,
-                now.mask,
-                greedy=True,
-            )
+            actions = np.empty(len(now.slots), dtype=np.int64)
+            for number, player in enumerate((actor, *opponents.actors)):
+                rows = now.players == number
+                if rows.any():
+                    actions[rows], _ = sample_actions(
+                        player,
+                        now.tiles[rows],
+                        now.table[rows],
+                        now.mask[rows],
+                        greedy=True,
+                    )
             now = pool.step(actions)
             results.extend(now.results)
 
     ranks = np.zeros((seeds, N_PLAYERS))
     scores = np.zeros((seeds, N_PLAYERS))
     for result in results:
-        seat = result.game.seats[0]
+        seat = result.game.players.index(0)
         row = result.game.seed - EVALUATION_SEED
         ranks[row, seat] = result.ranks[seat]
         scores[row, seat] = result.scores[seat]

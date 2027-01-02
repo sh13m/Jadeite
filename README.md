@@ -56,7 +56,19 @@ uv run jadeite-train --run-dir runs/field-ppo --iterations 1000
 uv run jadeite-train --run-dir runs/field-ppo --iterations 2000 --resume
 ```
 
-Training pauses regularly to play the policy against three heuristic players. It does not learn from these games. An average rank below 2.5 beats the heuristic.
+Training pauses regularly to play the policy against three opponents. It does not learn from these games. An average rank below 2.5 beats them.
+
+The opponents are three heuristic players by default. To use trained models, set `JADEITE_EVAL_OPPONENTS` in `.env` to one bot for all three seats, or to three separated by commas. Each is `heuristic` or a checkpoint, with relative paths working as for `--run-dir`:
+
+```bash
+# Three copies of one checkpoint
+JADEITE_EVAL_OPPONENTS=runs/field-ppo/best.pt
+
+# A mixed table
+JADEITE_EVAL_OPPONENTS=heuristic,runs/field-ppo/best.pt,runs/other/best.pt
+```
+
+Opponents are loaded once, when training starts. Ranks against different opponents cannot be compared, so a run that already has a `best.pt` cannot resume with other opponents. Copy its `latest.pt` or `best.pt` to a new run directory as `latest.pt` and resume there instead.
 
 Each run directory holds `latest.pt` to resume from, `best.pt` with the best evaluation so far, and `log.jsonl`. Relative `--run-dir` paths start from `JADEITE_WEIGHTS_DIR` if it is set in `.env`, which keeps runs in a separate repository. Otherwise they start from the current directory.
 
