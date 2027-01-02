@@ -104,17 +104,17 @@ async def run(mode: str, token: str, policy: Policy, *, games: int) -> None:
     total = 1 if mode == "validate" else games
 
     for game_index in range(total):
+        if mode != "validate":
+            print(
+                f"queueing ranked game {game_index + 1}/{total}",
+                flush=True,
+            )
         await play_one_game(
             url,
             token,
             policy,
             wait_for_validation=wait_for_validation,
         )
-        if game_index + 1 < total:
-            print(
-                f"queueing ranked game {game_index + 2}/{total}",
-                flush=True,
-            )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
