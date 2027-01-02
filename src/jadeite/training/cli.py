@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 from dotenv import load_dotenv
 
+from jadeite.config import WEIGHTS_DIR_VARIABLE, resolve_weights_path
 from jadeite.model.features import N_PLAYERS
 from jadeite.model.network import ModelConfig
 from jadeite.training.env import RewardConfig, WorkerPool
@@ -19,7 +20,6 @@ from jadeite.training.rollout import Collector
 
 CHECKPOINT_NAME = "latest.pt"
 BEST_NAME = "best.pt"
-WEIGHTS_DIR_VARIABLE = "JADEITE_WEIGHTS_DIR"
 
 
 @dataclass
@@ -98,18 +98,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def resolve_run_dir(run_dir: Path) -> Path:
-    """Place a relative run directory inside the weights repository, if set."""
-    weights_dir = os.environ.get(WEIGHTS_DIR_VARIABLE)
-    if not weights_dir or run_dir.is_absolute():
-        return run_dir
-    root = Path(weights_dir).expanduser()
-    # A typo here would otherwise scatter checkpoints into a new directory.
-    if not root.is_dir():
-        raise SystemExit(f"{WEIGHTS_DIR_VARIABLE} is not a directory: {root}")
-    return root / run_dir
-
-
 def pick_device(name: str) -> torch.device:
     """Resolve `auto` to the GPU when there is one."""
     if name == "auto":
@@ -147,7 +135,7 @@ def train(args: argparse.Namespace) -> None:
     device = pick_device(args.device)
     torch.manual_seed(args.seed)
     torch.set_float32_matmul_precision("high")
-    run_dir = resolve_run_dir(args.run_dir)
+    run_dir = resolve_weights_path(args.run_dir)
     checkpoint_path = run_dir / CHECKPOINT_NAME
     if checkpoint_path.exists() and not args.resume:
         raise SystemExit(f"{checkpoint_path} exists; pass --resume or a new --run-dir")

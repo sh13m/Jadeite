@@ -32,11 +32,19 @@ uv run jadeite-client --mode ranked
 uv run jadeite-client --mode ranked --loop 10
 ```
 
+The client plays the heuristic by default. To play a trained model, install the training dependencies with `uv sync --group train` and set `JADEITE_MODEL` in `.env` to its checkpoint:
+
+```bash
+JADEITE_MODEL=runs/field-ppo/best.pt
+```
+
+Relative paths start from `JADEITE_WEIGHTS_DIR` if it is set, and from the current directory otherwise. The client prints which policy it loaded, and stops if the model cannot be loaded.
+
 See RiichiLab's [validation](https://riichi.dev/docs/validation) and [ranked](https://riichi.dev/docs/ranked) docs.
 
 ## Training
 
-`jadeite-train` trains a field-attention policy. It first imitates the heuristic, then improves by PPO self-play. The client does not use this policy yet and still plays the heuristic.
+`jadeite-train` trains a field-attention policy. It first imitates the heuristic, then improves by PPO self-play. See [RiichiLab](#riichilab) for playing with the result.
 
 ```bash
 uv sync --group train
