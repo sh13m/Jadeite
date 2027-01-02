@@ -56,19 +56,19 @@ Each run directory holds `latest.pt` to resume from, `best.pt` with the best eva
 
 Run and hardware:
 
-| Flag | Default | Description |
+| Flag&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Default&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Description |
 | --- | --- | --- |
 | `--run-dir PATH` | `runs/field-ppo` | Where to save checkpoints and the log. Must not already hold a `latest.pt`, unless resuming. |
 | `--resume` | off | Continue from `latest.pt` in `--run-dir`. |
 | `--iterations N` | `1000` | Total iterations to reach, counting imitation and any done before resuming. |
 | `--imitation N` | `50` | Iterations that imitate the heuristic before PPO starts. `0` for no imitation. |
 | `--device NAME` | `auto` | `auto`, `cuda` or `cpu`. `auto` uses the GPU if there is one. |
-| `--workers N` | half the CPU threads, at most 16 | Processes that simulate games. |
+| `--workers N` | up to `16` | Processes that simulate games. The default is half the CPU threads, at most 16. |
 | `--seed N` | `0` | Seed for the starting weights and the self-play deals. Evaluation deals are always the same. |
 
 Self-play and learning:
 
-| Flag | Default | Description |
+| Flag&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Default | Description |
 | --- | --- | --- |
 | `--envs N` | `256` | Games played in parallel. |
 | `--steps N` | `128` | Steps each game advances per iteration. An iteration collects about `envs × steps` decisions. |
@@ -80,14 +80,14 @@ Self-play and learning:
 
 Evaluation:
 
-| Flag | Default | Description |
+| Flag&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Default | Description |
 | --- | --- | --- |
 | `--eval-every N` | `50` | Iterations between evaluations. One also runs at the end of imitation and of training. `0` disables them all, and `best.pt` with them. |
 | `--eval-games N` | `1000` | Games per evaluation, rounded down to a multiple of 4 so the policy plays each deal from every seat. Fewer is faster, but makes the rank noisier and `best.pt` less reliable. |
 
 Model size:
 
-| Flag | Default | Description |
+| Flag&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Default | Description |
 | --- | --- | --- |
 | `--width N` | `192` | Size of each field's representation. Must be divisible by 3, and two thirds of it by `--heads`. |
 | `--layers N` | `4` | Number of attention blocks. |
