@@ -66,9 +66,10 @@ class Player:
                 history,
             )
         if greedy:
-            actions = log_probs.argmax(dim=-1, keepdim=True)
-        else:
-            actions = torch.multinomial(log_probs.exp(), 1)
+            # Evaluation and live play only need the action.
+            actions = log_probs.argmax(dim=-1)
+            return actions.cpu().numpy(), np.empty(0, dtype=np.float32)
+        actions = torch.multinomial(log_probs.exp(), 1)
         chosen = log_probs.gather(1, actions)
         return actions.squeeze(1).cpu().numpy(), chosen.squeeze(1).cpu().numpy()
 

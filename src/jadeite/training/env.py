@@ -246,16 +246,25 @@ def _run_worker(
     expert: bool,
 ) -> None:
     """Serve one `EnvBatch` until told to stop."""
-    source = (
-        iter(games)
-        if games is not None
-        else (Game(seed) for seed in count(first_seed, seed_step))
-    )
+
+    def start(games_for_worker: list[Game] | None) -> EnvBatch:
+        games_source = (
+            iter(games_for_worker)
+            if games_for_worker is not None
+            else (Game(seed) for seed in count(first_seed, seed_step))
+        )
+        return EnvBatch(games_source, envs, reward, expert=expert)
+
     try:
-        batch = EnvBatch(source, envs, reward, expert=expert)
+        batch = start(games)
         connection.send(batch.decisions())
-        while (actions := connection.recv()) is not None:
-            connection.send(batch.step(actions))
+        while (message := connection.recv()) is not None:
+            # A finished evaluation leaves the worker idle until the next schedule.
+            if isinstance(message, tuple):
+                batch = start(message[1])
+                connection.send(batch.decisions())
+            else:
+                connection.send(batch.step(message))
     except (EOFError, KeyboardInterrupt):
         return
 
@@ -338,6 +347,14 @@ class WorkerPool:
         for connection, size in zip(self.connections, self.sizes, strict=True):
             connection.send(actions[start : start + size])
             start += size
+        self.current = self._receive()
+        return self.current
+
+    def restart(self, games: list[Game]) -> Decisions:
+        """Replay a finite schedule on the workers that are already running."""
+        workers = len(self.connections)
+        for worker, connection in enumerate(self.connections):
+            connection.send(("reset", games[worker::workers]))
         self.current = self._receive()
         return self.current
 

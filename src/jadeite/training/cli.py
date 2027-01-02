@@ -21,7 +21,7 @@ from jadeite.config import (
 from jadeite.model.config import ModelConfig
 from jadeite.model.features import N_PLAYERS
 from jadeite.training.env import RewardConfig, WorkerPool
-from jadeite.training.evaluate import Opponents, evaluate
+from jadeite.training.evaluate import Evaluator, Opponents
 from jadeite.training.ppo import PPOConfig, PPOTrainer
 from jadeite.training.rollout import Collector
 
@@ -228,14 +228,38 @@ def train(args: argparse.Namespace) -> None:
     parameters = sum(p.numel() for p in trainer.actor.parameters())
     print(f"device={device} actor_parameters={parameters:,} {model}", flush=True)
     print(f"run_dir={run_dir}", flush=True)
+    evaluator = None
     if opponents is not None:
         print(f"evaluation opponents: {opponents}", flush=True)
         use_opponents(opponents, progress, run_dir)
-    if progress.iteration < progress.imitation:
-        train_phase(args, trainer, model, progress, run_dir, opponents, imitating=True)
-    if progress.iteration == progress.imitation:
-        trainer.begin_ppo()
-    train_phase(args, trainer, model, progress, run_dir, opponents, imitating=False)
+        evaluator = Evaluator(opponents, args.eval_games, args.envs, args.workers)
+    try:
+        if progress.iteration < progress.imitation:
+            train_phase(
+                args,
+                trainer,
+                model,
+                progress,
+                run_dir,
+                opponents,
+                evaluator,
+                imitating=True,
+            )
+        if progress.iteration == progress.imitation:
+            trainer.begin_ppo()
+        train_phase(
+            args,
+            trainer,
+            model,
+            progress,
+            run_dir,
+            opponents,
+            evaluator,
+            imitating=False,
+        )
+    finally:
+        if evaluator is not None:
+            evaluator.close()
 
 
 def use_opponents(opponents: Opponents, progress: Progress, run_dir: Path) -> None:
@@ -261,6 +285,7 @@ def train_phase(
     progress: Progress,
     run_dir: Path,
     opponents: Opponents | None,
+    evaluator: Evaluator | None,
     *,
     imitating: bool,
 ) -> None:
@@ -320,14 +345,12 @@ def train_phase(
                 flush=True,
             )
             last = iteration == end
-            if opponents is not None and (iteration % args.eval_every == 0 or last):
-                result = evaluate(
-                    trainer.actor,
-                    opponents,
-                    args.eval_games,
-                    args.envs,
-                    args.workers,
-                )
+            if (
+                opponents is not None
+                and evaluator is not None
+                and (iteration % args.eval_every == 0 or last)
+            ):
+                result = evaluator.run(trainer.actor)
                 record["evaluation"] = {
                     **result._asdict(),
                     "opponents": opponents.names,
