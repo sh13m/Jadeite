@@ -68,7 +68,7 @@ JADEITE_EVAL_OPPONENTS=runs/field-ppo/best.pt
 JADEITE_EVAL_OPPONENTS=heuristic,runs/field-ppo/best.pt,runs/other/best.pt
 ```
 
-Opponents are loaded once, when training starts. Ranks against different opponents cannot be compared, so a run that already has a `best.pt` cannot resume with other opponents. Copy its `latest.pt` to a new run directory and resume there instead.
+Opponents are loaded once, when training starts. Ranks against different opponents cannot be compared, so a run that already has a `best.pt` cannot resume with other opponents. Copy its `latest.pt` or `best.pt` to a new run directory as `latest.pt` and resume there instead.
 
 Each run directory holds `latest.pt` to resume from, `best.pt` with the best evaluation so far, and `log.jsonl`. Relative `--run-dir` paths start from `JADEITE_WEIGHTS_DIR` if it is set in `.env`, which keeps runs in a separate repository. Otherwise they start from the current directory.
 

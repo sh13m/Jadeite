@@ -208,7 +208,8 @@ def use_opponents(opponents: Opponents, progress: Progress, run_dir: Path) -> No
     if (run_dir / BEST_NAME).exists():
         raise SystemExit(
             f"{run_dir / BEST_NAME} was measured against other opponents; "
-            f"copy {CHECKPOINT_NAME} to a new run directory and resume there",
+            f"copy it or {CHECKPOINT_NAME} to a new run directory as "
+            f"{CHECKPOINT_NAME} and resume there",
         )
     progress.opponents = opponents.identity
     progress.best_rank = float("inf")
