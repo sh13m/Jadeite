@@ -59,7 +59,7 @@ JADEITE_EVAL_OPPONENTS=runs/field-ppo/best.pt
 JADEITE_EVAL_OPPONENTS=heuristic,runs/field-ppo/best.pt,runs/other/best.pt
 ```
 
-A run directory holds `latest.pt`, `best.pt`, and `log.jsonl`. `best.pt` is the checkpoint with the best evaluation rank. Once it exists, changing opponents requires a new run with `--init-from`.
+A run directory holds `latest.pt`, `best.pt`, `config.json`, and `log.jsonl`. `config.json` stores the training flags, and each start appends that config to `log.jsonl`. `best.pt` is the checkpoint with the best evaluation rank. Once it exists, changing opponents requires a new run with `--init-from`.
 
 ### `--resume` and `--init-from`
 
@@ -81,8 +81,11 @@ uv run jadeite-train --run-dir runs/field-ppo-2 --init-from runs/field-ppo/best.
 | Opponents | Unchanged after `best.pt` exists | Can change |
 | `--history` | Kept | Can change, except from on to off |
 | Other model sizes | Kept | Kept |
+| Other flags | From `config.json` | From the source run's `config.json` when it exists |
 
 `--init-from` reads the checkpoint and leaves that file unchanged. The new run starts at iteration 0, so `--iterations 300` trains for 300 iterations.
+
+`--resume` and `--init-from` reuse the saved flags. A flag written on the command line overrides the saved value. If a run has no `config.json` yet, the next start creates one from the checkpoint and the current command.
 
 ### Training options
 
@@ -122,7 +125,7 @@ Model size:
 | `--heads N` | `4` | Attention heads. |
 | `--history N` | `32` | Decisions of the current hand the policy can see, including the current one. `0` disables history. |
 
-A resumed run keeps `--imitation`, `--width`, `--layers`, `--heads`, `--history`, and its current learning rates. On resume, `--learning-rate` only sets the policy maximum. Other flags return to their defaults unless passed again.
+On resume, the saved learning rates stay in the checkpoint. `--learning-rate` only sets the policy maximum.
 
 ## License
 

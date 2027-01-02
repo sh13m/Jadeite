@@ -3,9 +3,11 @@
 import argparse
 import json
 import os
+import sys
 import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 import torch
 from dotenv import load_dotenv
@@ -29,6 +31,30 @@ CHECKPOINT_NAME = "latest.pt"
 # Longer than any hand seen in testing, where the most was 29 decisions.
 DEFAULT_HISTORY = 32
 BEST_NAME = "best.pt"
+CONFIG_NAME = "config.json"
+LOG_NAME = "log.jsonl"
+# `--iterations` is included so an interrupted `--resume` can continue to the
+# same total. A later command can still raise it.
+PERSISTED_FLAGS = (
+    "iterations",
+    "imitation",
+    "device",
+    "envs",
+    "workers",
+    "steps",
+    "width",
+    "layers",
+    "heads",
+    "history",
+    "learning_rate",
+    "epochs",
+    "minibatch",
+    "entropy",
+    "target_kl",
+    "eval_every",
+    "eval_games",
+    "seed",
+)
 
 
 @dataclass
@@ -114,16 +140,81 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
+    args.explicit = given_flags(argv)
     if args.resume and args.init_from is not None:
         parser.error("--init-from starts a new run, so it cannot be used with --resume")
+    validate_args(parser, args)
+    return args
+
+
+def given_flags(argv: list[str] | None) -> set[str]:
+    """Return the flags written on the command line."""
+    items = sys.argv[1:] if argv is None else argv
+    given: set[str] = set()
+    for item in items:
+        if item.startswith("--") and item != "--":
+            given.add(item[2:].split("=", 1)[0].replace("-", "_"))
+    return given
+
+
+def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Reject flag values that training cannot use."""
     if args.history < 0:
         parser.error("--history must not be negative")
     if args.imitation < 0:
         parser.error("--imitation must not be negative")
+    if args.eval_every < 0:
+        parser.error("--eval-every must not be negative")
+    if args.eval_games < 1:
+        parser.error("--eval-games must be at least 1")
     for name in ("iterations", "envs", "workers", "steps", "epochs", "minibatch"):
         if getattr(args, name) < 1:
             parser.error(f"--{name} must be at least 1")
-    return args
+
+
+def flag_config(args: argparse.Namespace) -> dict[str, object]:
+    """Return the flags that a later resume or init should reuse."""
+    return {name: getattr(args, name) for name in PERSISTED_FLAGS}
+
+
+def read_config(path: Path) -> dict[str, object]:
+    """Read a saved flag config."""
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"{path} is not valid JSON") from exc
+    if not isinstance(loaded, dict):
+        raise SystemExit(f"{path} must contain a JSON object")
+    config: dict[str, object] = {}
+    for key, value in loaded.items():
+        if not isinstance(key, str):
+            raise SystemExit(f"{path} must contain a JSON object")
+        config[key] = value
+    return config
+
+
+def apply_config(
+    args: argparse.Namespace,
+    saved: dict[str, object],
+    *,
+    skip: set[str] | None = None,
+) -> None:
+    """Fill flags that were not written on this command line."""
+    ignored = skip or set()
+    for name in PERSISTED_FLAGS:
+        if name in ignored or name in args.explicit or name not in saved:
+            continue
+        setattr(args, name, saved[name])
+
+
+def write_config(path: Path, config: dict[str, object]) -> None:
+    """Write the flag config without leaving a partial file behind."""
+    text = json.dumps(config, indent=2, sort_keys=True) + "\n"
+    if path.exists() and path.read_text(encoding="utf-8") == text:
+        return
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)
 
 
 def pick_device(name: str) -> torch.device:
@@ -137,6 +228,44 @@ def append_log(path: Path, record: dict[str, object]) -> None:
     """Add one JSON line to the run log."""
     with path.open("a", encoding="utf-8") as file:
         file.write(json.dumps(record) + "\n")
+
+
+def restore_flags(
+    args: argparse.Namespace,
+    run_dir: Path,
+    checkpoint: dict[str, Any] | None,
+    source_path: Path | None,
+    source: dict[str, Any] | None,
+) -> None:
+    """Reload saved flags, and keep model size tied to the checkpoint."""
+    config_path = run_dir / CONFIG_NAME
+    if args.resume:
+        if config_path.is_file():
+            apply_config(args, read_config(config_path))
+        if checkpoint is None:
+            raise SystemExit(f"{run_dir / CHECKPOINT_NAME} is missing")
+        model = ModelConfig(**checkpoint["model"])
+        args.width = model.width
+        args.layers = model.layers
+        args.heads = model.heads
+        args.history = model.history
+        args.imitation = int(checkpoint.get("imitation", 0))
+    elif source is not None and source_path is not None:
+        source_config = source_path.parent / CONFIG_NAME
+        if source_config.is_file():
+            apply_config(
+                args,
+                read_config(source_config),
+                skip={"imitation", "width", "layers", "heads", "history"},
+            )
+        model = ModelConfig(**source["model"])
+        args.width = model.width
+        args.layers = model.layers
+        args.heads = model.heads
+        if "history" not in args.explicit:
+            args.history = model.history
+        args.imitation = 0
+    validate_args(argparse.ArgumentParser(), args)
 
 
 def save_checkpoint(
@@ -160,13 +289,28 @@ def save_checkpoint(
 
 def train(args: argparse.Namespace) -> None:
     """Run the training loop."""
-    device = pick_device(args.device)
-    torch.manual_seed(args.seed)
-    torch.set_float32_matmul_precision("high")
     run_dir = resolve_weights_path(args.run_dir)
     checkpoint_path = run_dir / CHECKPOINT_NAME
     if checkpoint_path.exists() and not args.resume:
         raise SystemExit(f"{checkpoint_path} exists; pass --resume or a new --run-dir")
+    if args.resume and not checkpoint_path.is_file():
+        raise SystemExit(f"no checkpoint to resume: {checkpoint_path}")
+
+    checkpoint = None
+    if args.resume:
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    source = None
+    source_path = None
+    if args.init_from is not None:
+        source_path = resolve_weights_path(args.init_from)
+        if not source_path.is_file():
+            raise SystemExit(f"--init-from is not a file: {source_path}")
+        source = torch.load(source_path, map_location="cpu", weights_only=True)
+    restore_flags(args, run_dir, checkpoint, source_path, source)
+
+    device = pick_device(args.device)
+    torch.manual_seed(args.seed)
+    torch.set_float32_matmul_precision("high")
 
     model = ModelConfig(
         width=args.width,
@@ -175,9 +319,7 @@ def train(args: argparse.Namespace) -> None:
         history=args.history,
     )
     progress = Progress(imitation=args.imitation)
-    checkpoint = None
-    if args.resume:
-        checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    if checkpoint is not None:
         model = ModelConfig(**checkpoint["model"])
         progress = Progress(
             # Checkpoints from before the warm start existed never imitated.
@@ -188,12 +330,7 @@ def train(args: argparse.Namespace) -> None:
         # Older checkpoints were always measured against the heuristic.
         if "opponents" in checkpoint:
             progress.opponents = checkpoint["opponents"]
-    source = None
-    if args.init_from is not None:
-        path = resolve_weights_path(args.init_from)
-        if not path.is_file():
-            raise SystemExit(f"--init-from is not a file: {path}")
-        source = torch.load(path, map_location=device, weights_only=True)
+    if source is not None:
         model = replace(ModelConfig(**source["model"]), history=args.history)
         progress = Progress(imitation=0)
     opponents = None
@@ -225,9 +362,14 @@ def train(args: argparse.Namespace) -> None:
             ) from exc
 
     run_dir.mkdir(parents=True, exist_ok=True)
+    config = flag_config(args)
+    config_path = run_dir / CONFIG_NAME
+    write_config(config_path, config)
+    append_log(run_dir / LOG_NAME, {"event": "config", "config": config})
     parameters = sum(p.numel() for p in trainer.actor.parameters())
     print(f"device={device} actor_parameters={parameters:,} {model}", flush=True)
     print(f"run_dir={run_dir}", flush=True)
+    print(f"config={config_path}", flush=True)
     evaluator = None
     if opponents is not None:
         print(f"evaluation opponents: {opponents}", flush=True)
@@ -368,7 +510,7 @@ def train_phase(
                 save_checkpoint(run_dir / CHECKPOINT_NAME, trainer, model, progress)
             elif iteration % 10 == 0 or last:
                 save_checkpoint(run_dir / CHECKPOINT_NAME, trainer, model, progress)
-            append_log(run_dir / "log.jsonl", record)
+            append_log(run_dir / LOG_NAME, record)
 
 
 def main() -> None:
