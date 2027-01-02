@@ -10,6 +10,18 @@ from jadeite.model.features import encode_observation
 from jadeite.model.network import Actor, ModelConfig
 
 
+def load_actor(path: Path, device: torch.device) -> tuple[Actor, int]:
+    """Load the actor and its iteration from a training checkpoint."""
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    actor = Actor(ModelConfig(**checkpoint["model"]))
+    try:
+        actor.load_state_dict(checkpoint["trainer"]["actor"])
+    except RuntimeError as exc:
+        raise SystemExit(f"{path} was saved by an incompatible model version") from exc
+    iteration: int = checkpoint["iteration"]
+    return actor.to(device).eval(), iteration
+
+
 class ModelPolicy:
     """Choose the action a trained actor rates highest.
 
@@ -19,16 +31,7 @@ class ModelPolicy:
 
     def __init__(self, path: Path) -> None:
         """Load the actor from a training checkpoint."""
-        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-        self.actor = Actor(ModelConfig(**checkpoint["model"]))
-        try:
-            self.actor.load_state_dict(checkpoint["trainer"]["actor"])
-        except RuntimeError as exc:
-            raise SystemExit(
-                f"{path} was saved by an incompatible model version",
-            ) from exc
-        self.actor.eval()
-        self.iteration: int = checkpoint["iteration"]
+        self.actor, self.iteration = load_actor(path, torch.device("cpu"))
 
     @torch.inference_mode()
     def __call__(self, obs: Observation) -> Action:

@@ -4,17 +4,24 @@ import argparse
 import json
 import os
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import torch
 from dotenv import load_dotenv
 
-from jadeite.config import WEIGHTS_DIR_VARIABLE, resolve_weights_path
+from jadeite.config import (
+    HEURISTIC_NAME,
+    N_OPPONENTS,
+    OPPONENTS_VARIABLE,
+    WEIGHTS_DIR_VARIABLE,
+    evaluation_opponents,
+    resolve_weights_path,
+)
 from jadeite.model.features import N_PLAYERS
 from jadeite.model.network import ModelConfig
 from jadeite.training.env import RewardConfig, WorkerPool
-from jadeite.training.evaluate import evaluate
+from jadeite.training.evaluate import Opponents, evaluate
 from jadeite.training.ppo import PPOConfig, PPOTrainer
 from jadeite.training.rollout import Collector
 
@@ -29,6 +36,8 @@ class Progress:
     imitation: int  # iterations spent imitating before PPO starts
     iteration: int = 0
     best_rank: float = float("inf")
+    # Which bots `best_rank` was measured against.
+    opponents: list[str] = field(default_factory=lambda: [HEURISTIC_NAME] * N_OPPONENTS)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -80,13 +89,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--eval-every",
         type=int,
         default=50,
-        help="iterations between heuristic matches, 0 to disable",
+        help="iterations between evaluations, 0 to disable; "
+        f"the opponents come from {OPPONENTS_VARIABLE}, or are the heuristic",
     )
     parser.add_argument(
         "--eval-games",
         type=int,
         default=1000,
-        help="games per heuristic match, more gives a less noisy rank",
+        help="games per evaluation, more gives a less noisy rank",
     )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
@@ -152,6 +162,12 @@ def train(args: argparse.Namespace) -> None:
             iteration=checkpoint["iteration"],
             best_rank=checkpoint.get("best_rank", float("inf")),
         )
+        # Older checkpoints were always measured against the heuristic.
+        if "opponents" in checkpoint:
+            progress.opponents = checkpoint["opponents"]
+    opponents = None
+    if args.eval_every:
+        opponents = Opponents(evaluation_opponents(), device)
     config = PPOConfig(
         learning_rate=args.learning_rate,
         epochs=args.epochs,
@@ -173,11 +189,29 @@ def train(args: argparse.Namespace) -> None:
     parameters = sum(p.numel() for p in trainer.actor.parameters())
     print(f"device={device} actor_parameters={parameters:,} {model}", flush=True)
     print(f"run_dir={run_dir}", flush=True)
+    if opponents is not None:
+        print(f"evaluation opponents: {opponents}", flush=True)
+        use_opponents(opponents, progress, run_dir)
     if progress.iteration < progress.imitation:
-        train_phase(args, trainer, model, progress, run_dir, imitating=True)
+        train_phase(args, trainer, model, progress, run_dir, opponents, imitating=True)
     if progress.iteration == progress.imitation:
         trainer.begin_ppo()
-    train_phase(args, trainer, model, progress, run_dir, imitating=False)
+    train_phase(args, trainer, model, progress, run_dir, opponents, imitating=False)
+
+
+def use_opponents(opponents: Opponents, progress: Progress, run_dir: Path) -> None:
+    """Start a new best score if the opponents changed since the checkpoint."""
+    if opponents.identity == progress.opponents:
+        return
+    # Ranks against different opponents cannot be compared, and replacing the old
+    # best would change a file that JADEITE_MODEL or another run may point to.
+    if (run_dir / BEST_NAME).exists():
+        raise SystemExit(
+            f"{run_dir / BEST_NAME} was measured against other opponents; "
+            f"copy {CHECKPOINT_NAME} to a new run directory and resume there",
+        )
+    progress.opponents = opponents.identity
+    progress.best_rank = float("inf")
 
 
 def train_phase(
@@ -186,6 +220,7 @@ def train_phase(
     model: ModelConfig,
     progress: Progress,
     run_dir: Path,
+    opponents: Opponents | None,
     *,
     imitating: bool,
 ) -> None:
@@ -241,17 +276,21 @@ def train_phase(
                 flush=True,
             )
             last = iteration == end
-            if args.eval_every and (iteration % args.eval_every == 0 or last):
+            if opponents is not None and (iteration % args.eval_every == 0 or last):
                 result = evaluate(
                     trainer.actor,
+                    opponents,
                     args.eval_games,
                     args.envs,
                     args.workers,
                 )
-                record["evaluation"] = result._asdict()
+                record["evaluation"] = {
+                    **result._asdict(),
+                    "opponents": opponents.names,
+                }
                 improved = result.average_rank < progress.best_rank
                 print(
-                    f"[{iteration}] vs heuristic: rank {result.average_rank:.3f} "
+                    f"[{iteration}] vs {opponents}: rank {result.average_rank:.3f} "
                     f"± {result.rank_error:.3f}, score {result.average_score:,.0f} "
                     f"({result.games} games){' best so far' if improved else ''}",
                     flush=True,
