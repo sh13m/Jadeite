@@ -83,8 +83,6 @@ uv run jadeite-train --run-dir runs/field-ppo-2 --init-from runs/field-ppo/best.
 | Other model sizes | Kept | Kept |
 | Other flags | From `config.json` | From the source run's `config.json` when it exists |
 
-`--init-from` reads the checkpoint and leaves that file unchanged. The new run starts at iteration 0, so `--iterations 300` trains for 300 iterations.
-
 On resume, model size and `--imitation` stay as saved, and `--learning-rate` only sets the policy maximum. Other flags come from `config.json` unless passed again. A missing `config.json` is created on the next start.
 
 ### Training options
