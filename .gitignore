@@ -20,6 +20,9 @@ venv/
 # uv / packaging
 .python-version.bak
 
+# Training runs
+runs/
+
 # Secrets
 .env
 .env.*

@@ -15,7 +15,7 @@ uv run pre-commit install
 cp .env.example .env
 ```
 
-Put your RiichiLab bot token in `.env` as `RIICHI_BOT_TOKEN`. Create the bot at [riichi.dev](https://riichi.dev) with a GitHub account. Register a 4-player bot; the current policy uses `Observation`.
+To play on RiichiLab, create a 4-player bot at [riichi.dev](https://riichi.dev) with a GitHub account and put its token in `.env` as `RIICHI_BOT_TOKEN`.
 
 ## RiichiLab
 
@@ -32,7 +32,76 @@ uv run jadeite-client --mode ranked
 uv run jadeite-client --mode ranked --loop 10
 ```
 
-The client reads `RIICHI_BOT_TOKEN` from the environment or `.env`. See RiichiLab's [validation](https://riichi.dev/docs/validation) and [ranked](https://riichi.dev/docs/ranked) docs.
+The client plays the heuristic by default. To play a trained model, install the training dependencies with `uv sync --group train` and set `JADEITE_MODEL` in `.env` to its checkpoint:
+
+```bash
+JADEITE_MODEL=runs/field-ppo/best.pt
+```
+
+Relative paths start from `JADEITE_WEIGHTS_DIR` if it is set, and from the current directory otherwise. The client prints which policy it loaded, and stops if the model cannot be loaded.
+
+See RiichiLab's [validation](https://riichi.dev/docs/validation) and [ranked](https://riichi.dev/docs/ranked) docs.
+
+## Training
+
+`jadeite-train` trains a field-attention policy. It first imitates the heuristic, then improves by PPO self-play. See [RiichiLab](#riichilab) for playing with the result.
+
+```bash
+uv sync --group train
+
+# Start a run
+uv run jadeite-train --run-dir runs/field-ppo --iterations 1000
+
+# Continue it to a higher total
+uv run jadeite-train --run-dir runs/field-ppo --iterations 2000 --resume
+```
+
+Training pauses regularly to play the policy against three heuristic players. It does not learn from these games. An average rank below 2.5 beats the heuristic.
+
+Each run directory holds `latest.pt` to resume from, `best.pt` with the best evaluation so far, and `log.jsonl`. Relative `--run-dir` paths start from `JADEITE_WEIGHTS_DIR` if it is set in `.env`, which keeps runs in a separate repository. Otherwise they start from the current directory.
+
+### Training options
+
+Run and hardware:
+
+| Flag&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Default&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Description |
+| --- | --- | --- |
+| `--run-dir PATH` | `runs/field-ppo` | Where to save checkpoints and the log. Must not already hold a `latest.pt`, unless resuming. |
+| `--resume` | off | Continue from `latest.pt` in `--run-dir`. |
+| `--iterations N` | `1000` | Total iterations to reach, counting imitation and any done before resuming. |
+| `--imitation N` | `50` | Iterations that imitate the heuristic before PPO starts. `0` for no imitation. |
+| `--device NAME` | `auto` | `auto`, `cuda` or `cpu`. `auto` uses the GPU if there is one. |
+| `--workers N` | up to `16` | Processes that simulate games. The default is half the CPU threads, at most 16. |
+| `--seed N` | `0` | Seed for the starting weights and the self-play deals. Evaluation deals are always the same. |
+
+Self-play and learning:
+
+| Flag&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Default | Description |
+| --- | --- | --- |
+| `--envs N` | `256` | Games played in parallel. |
+| `--steps N` | `128` | Steps each game advances per iteration. An iteration collects about `envs × steps` decisions. |
+| `--epochs N` | `2` | Times each iteration's decisions are trained on. |
+| `--minibatch N` | `2048` | Decisions per training step. Lower it if the GPU runs out of memory. |
+| `--learning-rate X` | `0.0003` | Learning rate for imitation and the critic, and the highest rate the policy can reach in PPO. |
+| `--target-kl X` | `0.01` | How much PPO aims to change the policy per iteration. The policy's learning rate starts at `0.00005`, drops when the change is over twice this, and rises when it is under half. |
+| `--entropy X` | `0.01` | Bonus for varied play in PPO. Higher explores more, lower lets the policy become more decisive. |
+
+Evaluation:
+
+| Flag&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Default | Description |
+| --- | --- | --- |
+| `--eval-every N` | `50` | Iterations between evaluations. One also runs at the end of imitation and of training. `0` disables them all, and `best.pt` with them. |
+| `--eval-games N` | `1000` | Games per evaluation, rounded down to a multiple of 4 so the policy plays each deal from every seat. Fewer is faster, but makes the rank noisier and `best.pt` less reliable. |
+
+Model size:
+
+| Flag&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Default | Description |
+| --- | --- | --- |
+| `--width N` | `192` | Size of each field's representation. Must be divisible by 3, and two thirds of it by `--heads`. |
+| `--layers N` | `4` | Number of attention blocks. |
+| `--heads N` | `4` | Attention heads per block. |
+
+A resumed run keeps its saved `--imitation`, `--width`, `--layers` and `--heads`, and ignores new values. It also keeps its current learning rates, so `--learning-rate` then only changes the policy's upper limit. Every other flag goes back to its default unless you pass it again.
 
 ## License
 

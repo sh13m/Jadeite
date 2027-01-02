@@ -14,6 +14,7 @@ dependencies = [
 
 [project.scripts]
 jadeite-client = "jadeite.client:main"
+jadeite-train = "jadeite.training.cli:main"
 
 [dependency-groups]
 dev = [
@@ -25,9 +26,14 @@ notebook = [
     "ipykernel>=7.4.0,<8",
     "ipywidgets>=8.1.9,<9",
 ]
+train = [
+    "numpy>=2.5.5,<3",
+    "torch>=2.16.0,<3",
+]
 complete = [
     { include-group = "dev" },
     { include-group = "notebook" },
+    { include-group = "train" },
 ]
 
 [build-system]
