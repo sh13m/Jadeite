@@ -44,7 +44,7 @@ See RiichiLab's [validation](https://riichi.dev/docs/validation) and [ranked](ht
 
 ## Training
 
-`jadeite-train` trains a field-attention policy. It first imitates the heuristic, then improves by PPO self-play. See [RiichiLab](#riichilab) for playing with the result.
+`jadeite-train` trains a policy based on the [Field-Time Transformer](https://arxiv.org/abs/2611.35759). It first imitates the heuristic, then improves by PPO self-play. See [RiichiLab](#riichilab) for playing with the result.
 
 ```bash
 uv sync --group train
@@ -52,8 +52,11 @@ uv sync --group train
 # Start a run
 uv run jadeite-train --run-dir runs/field-ppo --iterations 1000
 
-# Continue it to a higher total
+# Continue the same run to a higher total
 uv run jadeite-train --run-dir runs/field-ppo --iterations 2000 --resume
+
+# Start a new run from a trained model
+uv run jadeite-train --run-dir runs/field-ppo-2 --init-from runs/field-ppo/best.pt
 ```
 
 Training pauses regularly to play the policy against three opponents. It does not learn from these games. An average rank below 2.5 beats them.
@@ -68,18 +71,36 @@ JADEITE_EVAL_OPPONENTS=runs/field-ppo/best.pt
 JADEITE_EVAL_OPPONENTS=heuristic,runs/field-ppo/best.pt,runs/other/best.pt
 ```
 
-Opponents are loaded once, when training starts. Ranks against different opponents cannot be compared, so a run that already has a `best.pt` cannot resume with other opponents. Copy its `latest.pt` or `best.pt` to a new run directory as `latest.pt` and resume there instead.
+Opponents are loaded once, when training starts. Ranks against different opponents cannot be compared, so a run that already has a `best.pt` cannot resume with other opponents. Use `--init-from` to carry on in a new run instead.
 
 Each run directory holds `latest.pt` to resume from, `best.pt` with the best evaluation so far, and `log.jsonl`. Relative `--run-dir` paths start from `JADEITE_WEIGHTS_DIR` if it is set in `.env`, which keeps runs in a separate repository. Otherwise they start from the current directory.
+
+### Continuing from a checkpoint
+
+Use `--resume` to carry on with an unfinished run, and `--init-from` to build on a trained model with something changed, such as the opponents or `--history`.
+
+| | `--resume` | `--init-from PATH` |
+| --- | --- | --- |
+| Run directory | The same one | A new one |
+| Starts from | Its `latest.pt` | Any checkpoint, usually a `best.pt` |
+| Iteration count | Continues | Restarts at 0, without imitation |
+| Best score | Kept | Starts over |
+| Policy's learning rate | Kept | Starts small again |
+| Evaluation opponents | Must stay the same once there is a `best.pt` | Can change |
+| `--history` | Kept | Can change, except from on to off |
+| Other model sizes | Kept | Kept |
+
+`--init-from` only reads the checkpoint, so the original run is not changed. Since the count restarts, `--iterations 300` means 300 more iterations.
 
 ### Training options
 
 Run and hardware:
 
-| Flag&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Default&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Description |
+| Flag&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Default&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Description |
 | --- | --- | --- |
 | `--run-dir PATH` | `runs/field-ppo` | Where to save checkpoints and the log. Must not already hold a `latest.pt`, unless resuming. |
-| `--resume` | off | Continue from `latest.pt` in `--run-dir`. |
+| `--resume` | off | Continue the run in `--run-dir` from its `latest.pt`. |
+| `--init-from PATH` | none | Start a new run from this trained model. See [Continuing from a checkpoint](#continuing-from-a-checkpoint). |
 | `--iterations N` | `1000` | Total iterations to reach, counting imitation and any done before resuming. |
 | `--imitation N` | `50` | Iterations that imitate the heuristic before PPO starts. `0` for no imitation. |
 | `--device NAME` | `auto` | `auto`, `cuda` or `cpu`. `auto` uses the GPU if there is one. |
@@ -112,8 +133,9 @@ Model size:
 | `--width N` | `192` | Size of each field's representation. Must be divisible by 3, and two thirds of it by `--heads`. |
 | `--layers N` | `4` | Number of attention blocks. |
 | `--heads N` | `4` | Attention heads per block. |
+| `--history N` | `32` | Decisions of the current hand the policy can look back on, counting the one being made. Hands rarely reach 30. `0` turns this off, which trains about twice as fast. |
 
-A resumed run keeps its saved `--imitation`, `--width`, `--layers` and `--heads`, and ignores new values. It also keeps its current learning rates, so `--learning-rate` then only changes the policy's upper limit. Every other flag goes back to its default unless you pass it again.
+A resumed run keeps its saved `--imitation`, `--width`, `--layers`, `--heads` and `--history`, and ignores new values. It also keeps its current learning rates, so `--learning-rate` then only changes the policy's upper limit. Every other flag goes back to its default unless you pass it again.
 
 ## License
 
