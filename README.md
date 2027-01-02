@@ -59,7 +59,7 @@ uv run jadeite-train --run-dir runs/field-ppo --iterations 2000 --resume
 uv run jadeite-train --run-dir runs/field-ppo-2 --init-from runs/field-ppo/best.pt
 ```
 
-Training pauses regularly to play the policy against three opponents. It does not learn from these games. An average rank below 2.5 beats them.
+Training pauses regularly to play the policy against three opponents. It does not learn from these games. An average rank below 2.5 beats them. The evaluation processes stay up between these pauses, so later evaluations do not start them again.
 
 The opponents are three heuristic players by default. To use trained models, set `JADEITE_EVAL_OPPONENTS` in `.env` to one bot for all three seats, or to three separated by commas. Each is `heuristic` or a checkpoint, with relative paths working as for `--run-dir`:
 
@@ -104,7 +104,7 @@ Run and hardware:
 | `--iterations N` | `1000` | Total iterations to reach, counting imitation and any done before resuming. |
 | `--imitation N` | `50` | Iterations that imitate the heuristic before PPO starts. `0` for no imitation. |
 | `--device NAME` | `auto` | `auto`, `cuda` or `cpu`. `auto` uses the GPU if there is one. |
-| `--workers N` | up to `16` | Processes that simulate games. The default is half the CPU threads, at most 16. |
+| `--workers N` | up to `16` | Processes that simulate training games. The default is half the CPU threads, at most 16. Evaluation keeps its own processes for the whole run, and uses up to 32 of them when an opponent is the heuristic. |
 | `--seed N` | `0` | Seed for the starting weights and the self-play deals. Evaluation deals are always the same. |
 
 Self-play and learning:
