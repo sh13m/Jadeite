@@ -10,6 +10,7 @@ import torch
 from jadeite.config import HEURISTIC_NAME
 from jadeite.model.features import N_PLAYERS
 from jadeite.model.network import Actor
+from jadeite.model.player import Player
 from jadeite.model.policy import load_actor
 from jadeite.training.env import (
     HEURISTIC,
@@ -18,7 +19,6 @@ from jadeite.training.env import (
     RewardConfig,
     WorkerPool,
 )
-from jadeite.training.rollout import sample_actions
 
 # Far from the self-play seeds, so evaluation walls are never trained on.
 EVALUATION_SEED = 1_000_000_000
@@ -83,19 +83,27 @@ def evaluate(
     ]
     results: list[GameResult] = []
     envs = min(envs, len(schedule))
+    # Every game has the same bots, so each bot always plays this many seats.
+    seats = [schedule[0].players.count(n) for n in range(len(opponents.actors) + 1)]
+    players = [
+        Player(bot, envs * count)
+        for bot, count in zip((actor, *opponents.actors), seats, strict=True)
+    ]
     with WorkerPool(envs, workers, RewardConfig(), games=schedule) as pool:
         now = pool.current
         results.extend(now.results)
         while len(now.slots):
             actions = np.empty(len(now.slots), dtype=np.int64)
-            for number, player in enumerate((actor, *opponents.actors)):
+            for number, player in enumerate(players):
                 rows = now.players == number
                 if rows.any():
-                    actions[rows], _ = sample_actions(
-                        player,
+                    table = now.slots[rows] // N_PLAYERS
+                    actions[rows], _ = player.act(
                         now.tiles[rows],
                         now.table[rows],
                         now.mask[rows],
+                        table * seats[number] + now.copies[rows],
+                        now.turns[rows],
                         greedy=True,
                     )
             now = pool.step(actions)

@@ -2,12 +2,15 @@
 
 from pathlib import Path
 
+import numpy as np
 import torch
 from riichienv import Action, Observation
 
 from jadeite.model.actions import legal_actions_by_id
-from jadeite.model.features import encode_observation
-from jadeite.model.network import Actor, ModelConfig
+from jadeite.model.config import ModelConfig
+from jadeite.model.features import HandClock, encode_observation
+from jadeite.model.network import Actor
+from jadeite.model.player import Player
 
 
 def load_actor(path: Path, device: torch.device) -> tuple[Actor, int]:
@@ -23,23 +26,25 @@ def load_actor(path: Path, device: torch.device) -> tuple[Actor, int]:
 
 
 class ModelPolicy:
-    """Choose the action a trained actor rates highest.
+    """Play one game with the actions a trained actor rates highest.
 
-    Runs on the CPU, which is fast enough for one decision at a time and leaves
-    the GPU free for training.
+    It remembers the current hand, so every game needs a new one.
     """
 
-    def __init__(self, path: Path) -> None:
-        """Load the actor from a training checkpoint."""
-        self.actor, self.iteration = load_actor(path, torch.device("cpu"))
+    def __init__(self, actor: Actor) -> None:
+        """Start a game."""
+        self.player = Player(actor, seats=1)
+        self.clock = HandClock()
 
-    @torch.inference_mode()
     def __call__(self, obs: Observation) -> Action:
-        """Return the best legal action."""
+        """Return the best legal action. Call this once for every decision."""
         features = encode_observation(obs)
-        log_probs = self.actor(
-            torch.from_numpy(features.tiles).float()[None],
-            torch.from_numpy(features.table).float()[None],
-            torch.from_numpy(features.mask)[None],
+        actions, _ = self.player.act(
+            features.tiles[None],
+            features.table[None],
+            features.mask[None],
+            np.zeros(1, dtype=np.int64),
+            np.array([self.clock.tick(obs)], dtype=np.int64),
+            greedy=True,
         )
-        return legal_actions_by_id(obs)[int(log_probs.argmax())]
+        return legal_actions_by_id(obs)[int(actions[0])]

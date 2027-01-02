@@ -6,13 +6,19 @@ games of that strength, so PPO does not begin with meaningless advantages.
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import numpy as np
 import torch
+from numpy.typing import NDArray
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from jadeite.model.network import Actor, Critic, ModelConfig
+from jadeite.model.config import ModelConfig
+from jadeite.model.features import BoolArray
+from jadeite.model.history import ReplayedHistory
+from jadeite.model.network import Actor, Critic
+from jadeite.model.player import group_hands
 from jadeite.training.rollout import Rollout, compute_advantages
 
 
@@ -42,12 +48,22 @@ class _Batch:
     table: Tensor
     mask: Tensor
     hidden: Tensor
+    positions: Tensor
     actions: Tensor
     log_probs: Tensor
     advantages: Tensor
     returns: Tensor
-    rows: Tensor  # decisions whose outcome is known
+    trainable: Tensor
+    hands: list[NDArray[np.int64]]  # rows of each hand with anything to train on
     explained_variance: float
+
+
+class _Result(NamedTuple):
+    """What the actor says about the trainable decisions of a minibatch."""
+
+    rows: Tensor
+    log_probs: Tensor
+    chosen: Tensor
 
 
 class PPOTrainer:
@@ -92,6 +108,14 @@ class PPOTrainer:
         elif kl < config.target_kl / 2:
             group["lr"] = min(used * 1.5, config.learning_rate)
         return used
+
+    def start_from(self, state: dict[str, dict[str, Tensor]]) -> None:
+        """Take over trained networks. Temporal attention may be new to them."""
+        missing, unexpected = self.actor.load_state_dict(state["actor"], strict=False)
+        if unexpected or any(".temporal" not in name for name in missing):
+            raise RuntimeError("the actor does not fit this model")
+        self.critic.load_state_dict(state["critic"])
+        self.critic_optimizer.load_state_dict(state["critic_optimizer"])
 
     def state_dict(self) -> dict[str, object]:
         """Return everything needed to resume."""
@@ -149,49 +173,74 @@ class PPOTrainer:
         old_values = values.cpu().numpy()
         advantages = compute_advantages(rollout, old_values, slot_count, config.trace)
         returns = advantages + old_values
-        rows = np.flatnonzero(~rollout.unresolved)
+        trainable = rollout.trainable
+        rows = np.flatnonzero(trainable)
         unexplained = advantages[rows].var() / (returns[rows].var() + 1e-8)
         return _Batch(
             tiles=tiles,
             table=table,
             mask=torch.from_numpy(rollout.mask).to(device),
             hidden=hidden,
+            positions=torch.from_numpy(rollout.positions).to(device),
             actions=torch.from_numpy(rollout.actions).to(device),
             log_probs=torch.from_numpy(rollout.log_probs).to(device),
             advantages=torch.from_numpy(advantages).to(device),
             returns=torch.from_numpy(returns).to(device),
-            rows=torch.from_numpy(rows).to(device),
+            trainable=torch.from_numpy(trainable).to(device),
+            hands=_hands_to_train(rollout, trainable),
             explained_variance=float(1 - unexplained),
         )
 
     def _minibatches(self, batch: _Batch) -> Iterator[Tensor]:
-        """Yield shuffled row indices for every epoch."""
+        """Yield the rows of shuffled whole hands for every epoch."""
+        lengths = np.array([len(hand) for hand in batch.hands])
         for _ in range(self.config.epochs):
-            order = torch.randperm(len(batch.rows), device=self.device)
-            for index in batch.rows[order].split(self.config.minibatch):
-                if len(index) > 1:
-                    yield index
+            order = torch.randperm(len(batch.hands)).numpy()
+            for group in group_hands(lengths[order], self.config.minibatch):
+                rows = np.concatenate([batch.hands[hand] for hand in order[group]])
+                yield torch.from_numpy(rows).to(self.device)
 
-    def _forward(self, batch: _Batch, index: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        """Return all log-probabilities, the chosen ones, and the value loss."""
-        tiles = batch.tiles[index].float()
-        table = batch.table[index].float()
+    def _run_actor(self, batch: _Batch, index: Tensor) -> _Result:
+        """Run the actor over whole hands, and keep the decisions to train on."""
         with self._autocast():
-            log_probs: Tensor = self.actor(tiles, table, batch.mask[index])
-            values: Tensor = self.critic(tiles, table, batch.hidden[index].float())
-        chosen = log_probs.gather(1, batch.actions[index, None]).squeeze(1)
-        return log_probs, chosen, F.mse_loss(values, batch.returns[index])
+            log_probs: Tensor = self.actor(
+                batch.tiles[index].float(),
+                batch.table[index].float(),
+                batch.mask[index],
+                ReplayedHistory(batch.positions[index]),
+            )
+        train = batch.trainable[index]
+        rows = index[train]
+        log_probs = log_probs[train]
+        chosen = log_probs.gather(1, batch.actions[rows, None]).squeeze(1)
+        return _Result(rows, log_probs, chosen)
+
+    def _train_critic(self, batch: _Batch, rows: Tensor) -> Tensor:
+        """Take one critic step and return its loss.
+
+        Call this after the actor's step, so that only one network's intermediate
+        results are in GPU memory at a time.
+        """
+        with self._autocast():
+            values: Tensor = self.critic(
+                batch.tiles[rows].float(),
+                batch.table[rows].float(),
+                batch.hidden[rows].float(),
+            )
+        loss = F.mse_loss(values, batch.returns[rows])
+        self._step(loss, self.critic, self.critic_optimizer)
+        return loss.detach()
 
     def imitate(self, rollout: Rollout, slot_count: int) -> dict[str, float]:
         """Fit the actor to the recorded actions and the critic to the results."""
         batch = self._prepare(rollout, slot_count)
         history: list[Tensor] = []
         for index in self._minibatches(batch):
-            log_probs, chosen, value_loss = self._forward(batch, index)
-            imitation_loss = -chosen.mean()
+            result = self._run_actor(batch, index)
+            imitation_loss = -result.chosen.mean()
             self._step(imitation_loss, self.actor, self.actor_optimizer)
-            self._step(value_loss, self.critic, self.critic_optimizer)
-            matches = log_probs.argmax(dim=-1) == batch.actions[index]
+            value_loss = self._train_critic(batch, result.rows)
+            matches = result.log_probs.argmax(dim=-1) == batch.actions[result.rows]
             history.append(
                 torch.stack(
                     (imitation_loss, value_loss, matches.float().mean())
@@ -207,22 +256,24 @@ class PPOTrainer:
         batch = self._prepare(rollout, slot_count)
         history: list[Tensor] = []
         for index in self._minibatches(batch):
-            log_probs, chosen, value_loss = self._forward(batch, index)
-            log_ratio = chosen - batch.log_probs[index]
+            result = self._run_actor(batch, index)
+            if len(result.rows) < 2:
+                continue
+            log_ratio = result.chosen - batch.log_probs[result.rows]
             ratio = log_ratio.exp()
-            advantage = batch.advantages[index]
+            advantage = batch.advantages[result.rows]
             advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
             clipped = ratio.clamp(1 - config.clip, 1 + config.clip)
             policy_loss = -torch.min(ratio * advantage, clipped * advantage).mean()
             # Illegal actions have probability zero and contribute nothing.
-            entropy = -(log_probs.exp() * log_probs).sum(dim=-1).mean()
+            entropy = -(result.log_probs.exp() * result.log_probs).sum(dim=-1).mean()
 
             self._step(
                 policy_loss - config.entropy * entropy,
                 self.actor,
                 self.actor_optimizer,
             )
-            self._step(value_loss, self.critic, self.critic_optimizer)
+            value_loss = self._train_critic(batch, result.rows)
 
             kl = (ratio - 1 - log_ratio).mean()
             clip_fraction = ((ratio - 1).abs() > config.clip).float().mean()
@@ -238,6 +289,22 @@ class PPOTrainer:
         metrics["actor_rate"] = self._adapt_actor_rate(metrics["kl"])
         metrics["explained_variance"] = batch.explained_variance
         return metrics
+
+
+def _hands_to_train(
+    rollout: Rollout,
+    trainable: BoolArray,
+) -> list[NDArray[np.int64]]:
+    """List the rows of each hand in order, from its start to its last known outcome.
+
+    Without a history, every decision counts as a hand of its own.
+    """
+    order = np.argsort(rollout.slots, kind="stable")
+    # An unresolved decision is always the last of its hand, so this leaves no gap.
+    order = order[~rollout.unresolved[order]]
+    starts = np.flatnonzero(rollout.positions[order] == 0)
+    hands = np.split(order, starts[1:])
+    return [hand for hand in hands if len(hand) and trainable[hand[-1]]]
 
 
 def _averages(names: tuple[str, ...], history: list[Tensor]) -> dict[str, float]:

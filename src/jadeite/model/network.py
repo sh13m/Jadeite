@@ -1,41 +1,65 @@
 """Field-attention actor and critic.
 
-This is the Field-Time Transformer (arXiv:2611.35759) without temporal attention.
-Each of the 34 tile kinds is one field and a global field holds the table state.
-Attention mixes the fields, and each action is read from the field it belongs to.
+This follows the Field-Time Transformer (arXiv:2611.35759). Each of the 34 tile
+kinds is one field and a global field holds the table state. In the actor, every
+block first lets each field look back over its own past in the current hand, then
+mixes the fields. Each action is read from the field it belongs to. As in the
+paper, the critic has no temporal attention.
 """
 
-from dataclasses import dataclass
+from dataclasses import replace
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
 from jadeite.model.actions import RED_FIVE_KINDS
+from jadeite.model.config import ModelConfig
 from jadeite.model.features import (
     N_GLOBAL_FEATURES,
     N_HIDDEN_FEATURES,
     N_TILE_FEATURES,
     N_TILES,
 )
+from jadeite.model.history import History
 
 # The global field reads action ids 37-41 and 76-85. See `jadeite.model.actions`.
 GLOBAL_ACTIONS_BEFORE_KAN = 5
 GLOBAL_ACTIONS_AFTER_KAN = 10
 
 
-@dataclass(frozen=True)
-class ModelConfig:
-    """Network size."""
+def rotate(x: Tensor, positions: Tensor) -> Tensor:
+    """Apply rotary position embedding. `x` is (n, fields, heads, size)."""
+    half = x.shape[-1] // 2
+    steps = torch.arange(half, device=x.device, dtype=torch.float32)
+    angles = positions[:, None].float() * 10_000.0 ** (-steps / half)
+    cos = angles.cos()[:, None, None]
+    sin = angles.sin()[:, None, None]
+    a, b = x.float().chunk(2, dim=-1)
+    return torch.cat((a * cos - b * sin, a * sin + b * cos), dim=-1).to(x.dtype)
 
-    width: int = 192
-    layers: int = 4
-    heads: int = 4
 
-    def __post_init__(self) -> None:
-        """Reject widths that do not split evenly into attention heads."""
-        if self.width % 3 or (2 * self.width // 3) % self.heads:
-            raise ValueError("2/3 of width must be a whole multiple of heads")
+class TemporalAttention(nn.Module):
+    """Attention of each field over its own past in the current hand."""
+
+    def __init__(self, config: ModelConfig) -> None:
+        """Create the projections."""
+        super().__init__()
+        inner = config.heads * config.head_size
+        self.heads = config.heads
+        self.qkv = nn.Linear(config.width, 3 * inner, bias=False)
+        self.out = nn.Linear(inner, config.width, bias=False)
+        # Starting at zero lets a model without history gain it unchanged.
+        nn.init.zeros_(self.out.weight)
+
+    def forward(self, x: Tensor, layer: int, history: History) -> Tensor:
+        """Attend over time. `x` is (batch, fields, width)."""
+        batch, fields, _ = x.shape
+        q, k, v = self.qkv(x).view(batch, fields, 3, self.heads, -1).unbind(2)
+        q = rotate(q, history.positions)
+        k = rotate(k, history.positions)
+        out: Tensor = self.out(history.attend(layer, q, k, v).flatten(2))
+        return out
 
 
 class FieldAttention(nn.Module):
@@ -44,7 +68,7 @@ class FieldAttention(nn.Module):
     def __init__(self, config: ModelConfig) -> None:
         """Create the projections."""
         super().__init__()
-        inner = 2 * config.width // 3
+        inner = config.heads * config.head_size
         self.heads = config.heads
         self.qkv = nn.Linear(config.width, 3 * inner, bias=False)
         self.out = nn.Linear(inner, config.width, bias=False)
@@ -76,18 +100,27 @@ class SwiGLU(nn.Module):
 
 
 class Block(nn.Module):
-    """Pre-norm field attention followed by a feed-forward network."""
+    """Pre-norm temporal attention, field attention and feed-forward network."""
 
-    def __init__(self, config: ModelConfig) -> None:
+    def __init__(self, config: ModelConfig, layer: int) -> None:
         """Create the sub-layers."""
         super().__init__()
+        self.layer = layer
+        self.temporal: TemporalAttention | None = None
+        if config.history:
+            self.temporal_norm = nn.RMSNorm(config.width)
+            self.temporal = TemporalAttention(config)
         self.attention_norm = nn.RMSNorm(config.width)
         self.attention = FieldAttention(config)
         self.ffn_norm = nn.RMSNorm(config.width)
         self.ffn = SwiGLU(config.width)
 
-    def forward(self, x: Tensor) -> Tensor:
-        """Apply both residual sub-layers."""
+    def forward(self, x: Tensor, history: History | None) -> Tensor:
+        """Apply the residual sub-layers."""
+        if self.temporal is not None:
+            if history is None:
+                raise ValueError("this model needs a history")
+            x = x + self.temporal(self.temporal_norm(x), self.layer, history)
         mixed: Tensor = x + self.attention(self.attention_norm(x))
         out: Tensor = mixed + self.ffn(self.ffn_norm(mixed))
         return out
@@ -115,12 +148,19 @@ class FieldEncoder(nn.Module):
             torch.where(kinds < 27, kinds % 9, kinds - 27 + 9),
             persistent=False,
         )
-        self.blocks = nn.ModuleList(Block(config) for _ in range(config.layers))
+        self.blocks = nn.ModuleList(
+            Block(config, layer) for layer in range(config.layers)
+        )
         self.norm = nn.RMSNorm(config.width)
         for embedding in (self.suit_embedding, self.rank_embedding):
             nn.init.normal_(embedding.weight, std=0.02)
 
-    def forward(self, tiles: Tensor, table: Tensor) -> tuple[Tensor, Tensor]:
+    def forward(
+        self,
+        tiles: Tensor,
+        table: Tensor,
+        history: History | None = None,
+    ) -> tuple[Tensor, Tensor]:
         """Return tile fields (batch, 34, width) and the global field."""
         identity = self.suit_embedding(self.suits) + self.rank_embedding(self.ranks)
         x = torch.cat(
@@ -128,7 +168,7 @@ class FieldEncoder(nn.Module):
             dim=1,
         )
         for block in self.blocks:
-            x = block(x)
+            x = block(x, history)
         out: Tensor = self.norm(x)
         return out[:, :N_TILES], out[:, N_TILES]
 
@@ -139,6 +179,7 @@ class Actor(nn.Module):
     def __init__(self, config: ModelConfig) -> None:
         """Create the encoder and the per-field readouts."""
         super().__init__()
+        self.config = config
         self.encoder = FieldEncoder(config, N_TILE_FEATURES)
         self.tile_head = nn.Linear(config.width, 3)  # discard, kan, red discard
         self.global_head = nn.Linear(
@@ -150,9 +191,15 @@ class Actor(nn.Module):
             nn.init.normal_(head.weight, std=0.01 / config.width**0.5)
             nn.init.zeros_(head.bias)
 
-    def forward(self, tiles: Tensor, table: Tensor, mask: Tensor) -> Tensor:
+    def forward(
+        self,
+        tiles: Tensor,
+        table: Tensor,
+        mask: Tensor,
+        history: History | None = None,
+    ) -> Tensor:
         """Return log-probabilities, with illegal actions at a huge negative value."""
-        tile_fields, global_field = self.encoder(tiles, table)
+        tile_fields, global_field = self.encoder(tiles, table, history)
         discard, kan, red = self.tile_head(tile_fields).unbind(-1)
         red_discard = red[:, RED_FIVE_KINDS]
         before, after = self.global_head(global_field).split(
@@ -170,7 +217,10 @@ class Critic(nn.Module):
     def __init__(self, config: ModelConfig) -> None:
         """Create the encoder and the value readout."""
         super().__init__()
-        self.encoder = FieldEncoder(config, N_TILE_FEATURES + N_HIDDEN_FEATURES)
+        self.encoder = FieldEncoder(
+            replace(config, history=0),
+            N_TILE_FEATURES + N_HIDDEN_FEATURES,
+        )
         self.head = nn.Linear(config.width, 1)
         nn.init.zeros_(self.head.weight)
         nn.init.zeros_(self.head.bias)

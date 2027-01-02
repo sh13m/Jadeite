@@ -10,22 +10,29 @@ from jadeite.heuristic import choose_action
 Policy = Callable[[Observation], Action]
 
 
-def load_policy() -> Policy:
+# A policy may remember the game it is playing, so each game gets its own.
+NewPolicy = Callable[[], Policy]
+
+
+def load_policy() -> NewPolicy:
     """Load the model named by `JADEITE_MODEL`, or use the heuristic if unset."""
     path = model_path()
     if path is None:
         print("policy: heuristic", flush=True)
-        return choose_action
+        return lambda: choose_action
     try:
         # PyTorch is optional, so only import it when a model is used.
-        from jadeite.model.policy import ModelPolicy
+        import torch
+
+        from jadeite.model.policy import ModelPolicy, load_actor
     except ModuleNotFoundError as exc:
         raise SystemExit(
             f"{MODEL_VARIABLE} needs {exc.name}; run `uv sync --group train`",
         ) from exc
-    policy = ModelPolicy(path)
-    print(f"policy: {path} (iteration {policy.iteration})", flush=True)
-    return policy
+    # The CPU is fast enough for one decision and leaves the GPU for training.
+    actor, iteration = load_actor(path, torch.device("cpu"))
+    print(f"policy: {path} (iteration {iteration})", flush=True)
+    return lambda: ModelPolicy(actor)
 
 
 class JadeiteAgent:

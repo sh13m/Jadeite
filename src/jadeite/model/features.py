@@ -118,3 +118,24 @@ def encode_hidden_hands(hands: list[list[int]], player_id: int) -> FloatArray:
             if tile in RED_FIVES:
                 planes[base + 4, kind] = 1
     return planes.T
+
+
+class HandClock:
+    """Number one seat's decisions within each hand of a single game."""
+
+    def __init__(self) -> None:
+        """Start before the first hand."""
+        self.hand: tuple[int, int, int] | None = None
+        self.turn = 0
+
+    def tick(self, obs: Observation) -> int:
+        """Return 0 for the hand's first decision, then 1, 2 and so on."""
+        # No two hands in a game share these. They are missing from the stubs.
+        hand: tuple[int, int, int] = (
+            obs.round_wind,  # ty: ignore[missing-attribute]
+            obs.kyoku_index,  # ty: ignore[missing-attribute]
+            obs.honba,  # ty: ignore[missing-attribute]
+        )
+        self.turn = self.turn + 1 if hand == self.hand else 0
+        self.hand = hand
+        return self.turn

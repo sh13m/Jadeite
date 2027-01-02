@@ -21,6 +21,7 @@ from jadeite.model.features import (
     N_TILES,
     BoolArray,
     FloatArray,
+    HandClock,
     encode_hidden_hands,
     encode_observation,
 )
@@ -73,6 +74,8 @@ class Decisions(NamedTuple):
     hidden: FloatArray  # (n, N_TILES, N_HIDDEN_FEATURES)
     slots: NDArray[np.int64]  # (n,)
     players: NDArray[np.int64]  # (n,) the number of the model that must decide
+    copies: NDArray[np.int64]  # (n,) which of that model's seats in the game
+    turns: NDArray[np.int64]  # (n,) the seat's earlier decisions in this hand
     expert: NDArray[np.int64]  # (n,) the heuristic's action, or -1 if not asked for
     rewards: NDArray[np.float32]  # (envs * 4,)
     dones: BoolArray  # (envs * 4,)
@@ -87,6 +90,8 @@ class _Table:
         self.env = RiichiEnv(game_mode=GAME_MODE, seed=game.seed)
         self.scores = np.zeros(N_PLAYERS, dtype=np.float32)
         self.waiting: list[Observation] = []
+        self.turns: list[int] = []  # one for each waiting decision
+        self.clocks = [HandClock() for _ in range(N_PLAYERS)]
         self.ready: dict[int, Action | Action3P] = {}
         observations = self.env.reset()
         self.scores[:] = self.env.scores()
@@ -95,12 +100,14 @@ class _Table:
     def _sort(self, observations: dict[int, Observation]) -> None:
         """Answer heuristic seats now and queue the models' seats."""
         self.waiting = []
+        self.turns = []
         self.ready = {}
         for seat, obs in observations.items():
             if self.game.players[seat] == HEURISTIC:
                 self.ready[seat] = choose_action(obs)
             else:
                 self.waiting.append(obs)
+                self.turns.append(self.clocks[seat].tick(obs))
 
     def advance(self, actions: list[int]) -> None:
         """Play the models' actions, then run until one must act again."""
@@ -188,10 +195,10 @@ class EnvBatch:
     def decisions(self) -> Decisions:
         """Encode every waiting decision."""
         waiting = [
-            (index * N_PLAYERS + obs.player_id, obs, table)
+            (index * N_PLAYERS + obs.player_id, obs, turn, table)
             for index, table in enumerate(self.tables)
             if table is not None
-            for obs in table.waiting
+            for obs, turn in zip(table.waiting, table.turns, strict=True)
         ]
         n = len(waiting)
         tiles = np.empty((n, N_TILES, N_TILE_FEATURES), dtype=np.float16)
@@ -200,12 +207,17 @@ class EnvBatch:
         hidden = np.empty((n, N_TILES, N_HIDDEN_FEATURES), dtype=np.float16)
         slots = np.empty(n, dtype=np.int64)
         players = np.empty(n, dtype=np.int64)
+        copies = np.empty(n, dtype=np.int64)
+        turns = np.empty(n, dtype=np.int64)
         expert = np.full(n, -1, dtype=np.int64)
-        for row, (slot, obs, game_table) in enumerate(waiting):
+        for row, (slot, obs, turn, game_table) in enumerate(waiting):
             tiles[row], table_state[row], mask[row] = encode_observation(obs)
             hidden[row] = encode_hidden_hands(game_table.env.hands, obs.player_id)
             slots[row] = slot
-            players[row] = game_table.game.players[obs.player_id]
+            seated = game_table.game.players
+            players[row] = seated[obs.player_id]
+            copies[row] = seated[: obs.player_id].count(players[row])
+            turns[row] = turn
             if self.expert:
                 expert[row] = action_id(choose_action(obs))
         return Decisions(
@@ -215,6 +227,8 @@ class EnvBatch:
             hidden,
             slots,
             players,
+            copies,
+            turns,
             expert,
             self.rewards.reshape(-1).copy(),
             self.dones.reshape(-1).copy(),
@@ -310,6 +324,8 @@ class WorkerPool:
                 ],
             ),
             np.concatenate([part.players for part in parts]),
+            np.concatenate([part.copies for part in parts]),
+            np.concatenate([part.turns for part in parts]),
             np.concatenate([part.expert for part in parts]),
             np.concatenate([part.rewards for part in parts]),
             np.concatenate([part.dones for part in parts]),

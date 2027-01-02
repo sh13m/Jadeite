@@ -4,7 +4,7 @@ import argparse
 import json
 import os
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import torch
@@ -18,14 +18,16 @@ from jadeite.config import (
     evaluation_opponents,
     resolve_weights_path,
 )
+from jadeite.model.config import ModelConfig
 from jadeite.model.features import N_PLAYERS
-from jadeite.model.network import ModelConfig
 from jadeite.training.env import RewardConfig, WorkerPool
 from jadeite.training.evaluate import Opponents, evaluate
 from jadeite.training.ppo import PPOConfig, PPOTrainer
 from jadeite.training.rollout import Collector
 
 CHECKPOINT_NAME = "latest.pt"
+# Longer than any hand seen in testing, where the most was 29 decisions.
+DEFAULT_HISTORY = 32
 BEST_NAME = "best.pt"
 
 
@@ -55,6 +57,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"relative paths start from {WEIGHTS_DIR_VARIABLE} when it is set",
     )
     parser.add_argument("--resume", action="store_true", help="continue --run-dir")
+    parser.add_argument(
+        "--init-from",
+        type=Path,
+        help="start a new run from the networks in this checkpoint, without "
+        "imitation; only --history may differ from its model size",
+    )
     parser.add_argument("--iterations", type=int, default=1000, help="total to reach")
     parser.add_argument(
         "--imitation",
@@ -75,6 +83,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--width", type=int, default=model.width)
     parser.add_argument("--layers", type=int, default=model.layers)
     parser.add_argument("--heads", type=int, default=model.heads)
+    parser.add_argument(
+        "--history",
+        type=int,
+        default=DEFAULT_HISTORY,
+        help="decisions of the current hand the actor can look back on, 0 for none",
+    )
     parser.add_argument("--learning-rate", type=float, default=ppo.learning_rate)
     parser.add_argument("--epochs", type=int, default=ppo.epochs)
     parser.add_argument("--minibatch", type=int, default=ppo.minibatch)
@@ -100,6 +114,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
+    if args.resume and args.init_from is not None:
+        parser.error("--init-from starts a new run, so it cannot be used with --resume")
+    if args.history < 0:
+        parser.error("--history must not be negative")
     if args.imitation < 0:
         parser.error("--imitation must not be negative")
     for name in ("iterations", "envs", "workers", "steps", "epochs", "minibatch"):
@@ -150,7 +168,12 @@ def train(args: argparse.Namespace) -> None:
     if checkpoint_path.exists() and not args.resume:
         raise SystemExit(f"{checkpoint_path} exists; pass --resume or a new --run-dir")
 
-    model = ModelConfig(width=args.width, layers=args.layers, heads=args.heads)
+    model = ModelConfig(
+        width=args.width,
+        layers=args.layers,
+        heads=args.heads,
+        history=args.history,
+    )
     progress = Progress(imitation=args.imitation)
     checkpoint = None
     if args.resume:
@@ -165,6 +188,14 @@ def train(args: argparse.Namespace) -> None:
         # Older checkpoints were always measured against the heuristic.
         if "opponents" in checkpoint:
             progress.opponents = checkpoint["opponents"]
+    source = None
+    if args.init_from is not None:
+        path = resolve_weights_path(args.init_from)
+        if not path.is_file():
+            raise SystemExit(f"--init-from is not a file: {path}")
+        source = torch.load(path, map_location=device, weights_only=True)
+        model = replace(ModelConfig(**source["model"]), history=args.history)
+        progress = Progress(imitation=0)
     opponents = None
     if args.eval_every:
         opponents = Opponents(evaluation_opponents(), device)
@@ -183,6 +214,14 @@ def train(args: argparse.Namespace) -> None:
             raise SystemExit(
                 f"{checkpoint_path} was saved by an incompatible model version; "
                 "start a new --run-dir",
+            ) from exc
+
+    if source is not None:
+        try:
+            trainer.start_from(source["trainer"])
+        except RuntimeError as exc:
+            raise SystemExit(
+                f"{args.init_from} does not fit a model with --history {args.history}",
             ) from exc
 
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -240,7 +279,7 @@ def train_phase(
         seed=seed,
         expert=imitating,
     ) as pool:
-        collector = Collector(pool)
+        collector = Collector(pool, model)
         slots = args.envs * N_PLAYERS
         for iteration in range(progress.iteration + 1, end + 1):
             began = time.perf_counter()
@@ -250,11 +289,15 @@ def train_phase(
                 metrics = trainer.imitate(rollout, slots)
             else:
                 rollout = collector.collect(trainer.actor, args.steps)
+                torch.cuda.empty_cache()
                 collected = time.perf_counter()
                 metrics = trainer.update(rollout, slots)
+            # Playing and learning need differently sized tensors. Without this, the
+            # memory cached for one would not be available to the other.
+            torch.cuda.empty_cache()
             finished = time.perf_counter()
             progress.iteration = iteration
-            decisions = len(rollout) - int(rollout.unresolved.sum())
+            decisions = int(rollout.trainable.sum())
             record: dict[str, object] = {
                 "iteration": iteration,
                 "phase": "imitation" if imitating else "ppo",

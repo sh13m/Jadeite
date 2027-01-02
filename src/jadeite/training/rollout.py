@@ -8,11 +8,12 @@ next decision, not the next player's.
 from dataclasses import dataclass
 
 import numpy as np
-import torch
 from numpy.typing import NDArray
 
+from jadeite.model.config import ModelConfig
 from jadeite.model.features import N_PLAYERS, BoolArray, FloatArray
 from jadeite.model.network import Actor
+from jadeite.model.player import Player
 from jadeite.training.env import WorkerPool
 
 NO_DECISION = -1
@@ -20,13 +21,18 @@ NO_DECISION = -1
 
 @dataclass
 class Rollout:
-    """Decisions in time order. `starts[i]:starts[i + 1]` is step `i`."""
+    """Decisions in time order. `starts[i]:starts[i + 1]` is step `i`.
+
+    Decisions before `starts[0]` were trained on earlier. They are only here so the
+    actor can look back on the hands that were still running.
+    """
 
     tiles: FloatArray
     table: FloatArray
     mask: BoolArray
     hidden: FloatArray
     slots: NDArray[np.int64]
+    positions: NDArray[np.int64]  # place in the hand's history, 0 where it starts
     actions: NDArray[np.int64]
     log_probs: NDArray[np.float32]
     rewards: NDArray[np.float32]
@@ -37,58 +43,50 @@ class Rollout:
     starts: list[int]
 
     def __len__(self) -> int:
-        """Return the number of decisions, including unresolved ones."""
+        """Return the number of decisions of every kind."""
         return len(self.slots)
 
-    def select_unresolved(self) -> "Rollout":
-        """Return the unresolved decisions as a one-step rollout."""
-        keep = self.unresolved
+    @property
+    def trainable(self) -> BoolArray:
+        """Mark decisions with a known outcome that were not trained on before."""
+        trainable = ~self.unresolved
+        trainable[: self.starts[0]] = False
+        return trainable
+
+    def unfinished(self) -> "Rollout":
+        """Return the unresolved decisions, after the rest of their hands so far."""
+        order = np.argsort(self.slots, kind="stable")
+        rank = np.empty_like(order)
+        rank[order] = np.arange(len(order))
+        unresolved = np.flatnonzero(self.unresolved)
+        context = [
+            order[rank[row] - self.positions[row] : rank[row]] for row in unresolved
+        ]
+        rows = np.concatenate((*context, unresolved))
+        size = len(rows) - len(unresolved)
         return Rollout(
-            tiles=self.tiles[keep],
-            table=self.table[keep],
-            mask=self.mask[keep],
-            hidden=self.hidden[keep],
-            slots=self.slots[keep],
-            actions=self.actions[keep],
-            log_probs=self.log_probs[keep],
-            rewards=self.rewards[keep],
-            terminal=self.terminal[keep],
-            unresolved=self.unresolved[keep],
-            starts=[0, int(keep.sum())],
+            tiles=self.tiles[rows],
+            table=self.table[rows],
+            mask=self.mask[rows],
+            hidden=self.hidden[rows],
+            slots=self.slots[rows],
+            positions=self.positions[rows],
+            actions=self.actions[rows],
+            log_probs=self.log_probs[rows],
+            rewards=self.rewards[rows],
+            terminal=self.terminal[rows],
+            unresolved=self.unresolved[rows],
+            starts=[size, len(rows)],
         )
-
-
-@torch.inference_mode()
-def sample_actions(
-    actor: Actor,
-    tiles: FloatArray,
-    table: FloatArray,
-    mask: BoolArray,
-    *,
-    greedy: bool = False,
-) -> tuple[NDArray[np.int64], NDArray[np.float32]]:
-    """Return an action and its log-probability for each decision."""
-    device = next(actor.parameters()).device
-    with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
-        log_probs = actor(
-            torch.from_numpy(tiles).to(device).float(),
-            torch.from_numpy(table).to(device).float(),
-            torch.from_numpy(mask).to(device),
-        )
-    if greedy:
-        actions = log_probs.argmax(dim=-1, keepdim=True)
-    else:
-        actions = torch.multinomial(log_probs.exp(), 1)
-    chosen = log_probs.gather(1, actions)
-    return actions.squeeze(1).cpu().numpy(), chosen.squeeze(1).cpu().numpy()
 
 
 class Collector:
     """Step a worker pool with the current policy."""
 
-    def __init__(self, pool: WorkerPool) -> None:
+    def __init__(self, pool: WorkerPool, model: ModelConfig) -> None:
         """Start from the pool's first decisions."""
         self.pool = pool
+        self.model = model
         self.carry: Rollout | None = None
 
     def collect(self, actor: Actor | None, steps: int) -> Rollout:
@@ -99,6 +97,8 @@ class Collector:
         """
         slot_count = self.pool.envs * N_PLAYERS
         capacity = (steps + 1) * slot_count
+        if self.carry is not None:
+            capacity += self.carry.starts[0]
         rewards = np.zeros(capacity, dtype=np.float32)
         terminal = np.zeros(capacity, dtype=np.bool_)
         latest = np.full(slot_count, NO_DECISION, dtype=np.int64)
@@ -108,9 +108,11 @@ class Collector:
         mask: list[BoolArray] = []
         hidden: list[FloatArray] = []
         slots: list[NDArray[np.int64]] = []
+        positions: list[NDArray[np.int64]] = []
         actions: list[NDArray[np.int64]] = []
         log_probs: list[NDArray[np.float32]] = []
         starts = [0]
+        player = None if actor is None else Player(actor, slot_count)
 
         if self.carry is not None:
             size = len(self.carry)
@@ -119,29 +121,41 @@ class Collector:
             mask.append(self.carry.mask)
             hidden.append(self.carry.hidden)
             slots.append(self.carry.slots)
+            positions.append(self.carry.positions)
             actions.append(self.carry.actions)
             log_probs.append(self.carry.log_probs)
             rewards[:size] = self.carry.rewards
-            latest[self.carry.slots] = np.arange(size)
-            starts.append(size)
+            starts = list(self.carry.starts)
+            latest[self.carry.slots[starts[0] :]] = np.arange(starts[0], size)
+            if player is not None:
+                hands = np.argsort(self.carry.slots, kind="stable")
+                player.recall(
+                    self.carry.tiles[hands],
+                    self.carry.table[hands],
+                    self.carry.mask[hands],
+                    self.carry.slots[hands],
+                    self.carry.positions[hands],
+                )
 
         for _ in range(steps):
             now = self.pool.current
-            if actor is None:
+            if player is None:
                 chosen = now.expert
                 chosen_log_probs = np.zeros(len(chosen), dtype=np.float32)
             else:
-                chosen, chosen_log_probs = sample_actions(
-                    actor,
+                chosen, chosen_log_probs = player.act(
                     now.tiles,
                     now.table,
                     now.mask,
+                    now.slots,
+                    now.turns,
                 )
             tiles.append(now.tiles)
             table.append(now.table)
             mask.append(now.mask)
             hidden.append(now.hidden)
             slots.append(now.slots)
+            positions.append(self.model.history_positions(now.turns))
             actions.append(chosen)
             log_probs.append(chosen_log_probs)
             end = starts[-1] + len(now.slots)
@@ -164,6 +178,7 @@ class Collector:
             mask=np.concatenate(mask),
             hidden=np.concatenate(hidden),
             slots=np.concatenate(slots),
+            positions=np.concatenate(positions),
             actions=np.concatenate(actions),
             log_probs=np.concatenate(log_probs),
             rewards=rewards[:total].copy(),
@@ -171,7 +186,7 @@ class Collector:
             unresolved=unresolved,
             starts=starts,
         )
-        self.carry = rollout.select_unresolved()
+        self.carry = rollout.unfinished()
         return rollout
 
 
@@ -183,7 +198,7 @@ def compute_advantages(
 ) -> NDArray[np.float32]:
     """Undiscounted GAE along each slot's own decisions.
 
-    Unresolved decisions get zero and must not be trained on.
+    Only the trainable decisions get a meaningful value.
     """
     advantages = np.zeros(len(rollout), dtype=np.float32)
     next_value = np.zeros(slot_count, dtype=np.float32)

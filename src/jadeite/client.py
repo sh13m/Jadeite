@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 from riichienv import Observation
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from jadeite.agent import JadeiteAgent, Policy, load_policy
+from jadeite.agent import JadeiteAgent, NewPolicy, load_policy
 
 VALIDATE_URL = "wss://game.riichi.dev/ws/validate"
 RANKED_URL = "wss://game.riichi.dev/ws/ranked"
@@ -49,7 +49,7 @@ def action_response(agent: JadeiteAgent, msg: dict[str, Any]) -> dict[str, Any]:
 async def play_one_game(
     url: str,
     token: str,
-    policy: Policy,
+    new_policy: NewPolicy,
     *,
     wait_for_validation: bool,
 ) -> None:
@@ -75,7 +75,7 @@ async def play_one_game(
             match msg.get("type"):
                 case "start_game":
                     seat = int(msg.get("id", 0))
-                    agent = JadeiteAgent(seat, policy)
+                    agent = JadeiteAgent(seat, new_policy())
                     game_uuid = msg.get("game_uuid")
                     print(f"start_game seat={seat} game_uuid={game_uuid}", flush=True)
                 case "request_action":
@@ -97,7 +97,7 @@ async def play_one_game(
                     continue
 
 
-async def run(mode: str, token: str, policy: Policy, *, games: int) -> None:
+async def run(mode: str, token: str, new_policy: NewPolicy, *, games: int) -> None:
     """Play validation or ranked games."""
     url = VALIDATE_URL if mode == "validate" else RANKED_URL
     wait_for_validation = mode == "validate"
@@ -112,7 +112,7 @@ async def run(mode: str, token: str, policy: Policy, *, games: int) -> None:
         await play_one_game(
             url,
             token,
-            policy,
+            new_policy,
             wait_for_validation=wait_for_validation,
         )
 
@@ -147,9 +147,9 @@ def main() -> None:
     if not token:
         raise SystemExit("RIICHI_BOT_TOKEN is not set")
 
-    policy = load_policy()
+    new_policy = load_policy()
     try:
-        asyncio.run(run(args.mode, token, policy, games=args.loop))
+        asyncio.run(run(args.mode, token, new_policy, games=args.loop))
     except InvalidStatus as exc:
         raise SystemExit(f"connection failed: {exc}") from exc
     except ConnectionClosed as exc:
