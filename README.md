@@ -59,17 +59,9 @@ JADEITE_EVAL_OPPONENTS=runs/field-ppo/best.pt
 JADEITE_EVAL_OPPONENTS=heuristic,runs/field-ppo/best.pt,runs/other/best.pt
 ```
 
-A run directory holds `latest.pt`, `best.pt`, `config.json`, and `log.jsonl`. `best.pt` is the best evaluation so far. After it exists, changing opponents needs a new run with `--init-from`.
+A run directory holds `latest.pt`, `best.pt`, `config.json`, and `log.jsonl`. `best.pt` is the best evaluation so far.
 
 ### `--resume` and `--init-from`
-
-```bash
-# Continue the same run to a higher total
-uv run jadeite-train --run-dir runs/field-ppo --iterations 2000 --resume
-
-# Start a new run from a trained model
-uv run jadeite-train --run-dir runs/field-ppo-2 --init-from runs/field-ppo/best.pt
-```
 
 | | `--resume` | `--init-from PATH` |
 | --- | --- | --- |
@@ -83,7 +75,7 @@ uv run jadeite-train --run-dir runs/field-ppo-2 --init-from runs/field-ppo/best.
 | Other model sizes | Kept | Kept |
 | Other flags | From `config.json` | From the source run's `config.json` when it exists |
 
-On resume, model size and `--imitation` stay as saved, and `--learning-rate` only sets the policy maximum. Other flags come from `config.json` unless passed again. A missing `config.json` is created on the next start.
+On resume, `--learning-rate` only sets the policy maximum. A flag passed again overrides `config.json`. A missing `config.json` is created on the next start.
 
 ### Training options
 
@@ -92,8 +84,8 @@ Run and hardware:
 | Flag&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Default&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Description |
 | --- | --- | --- |
 | `--run-dir PATH` | `runs/field-ppo` | Checkpoint and log directory. Refuses an existing `latest.pt` unless `--resume` is set. |
-| `--resume` | off | Continue `--run-dir` from `latest.pt`. |
-| `--init-from PATH` | none | Start a new run from this checkpoint. |
+| `--resume` | off | Continue this run. |
+| `--init-from PATH` | none | Load this checkpoint into a new run. |
 | `--iterations N` | `1000` | Total iterations to reach, including imitation and earlier progress. |
 | `--imitation N` | `50` | Heuristic imitation iterations before PPO. `0` skips imitation. |
 | `--device NAME` | `auto` | `auto`, `cuda`, or `cpu`. |
