@@ -1,6 +1,8 @@
 """Jadeite, a riichi mahjong bot."""
 
+from importlib.metadata import version
+
 from jadeite.agent import JadeiteAgent
 
-__version__ = "0.1.0"
+__version__ = version("jadeite")
 __all__ = ["JadeiteAgent"]
